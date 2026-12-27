@@ -43,7 +43,9 @@ DEFAULTS = {
     "screen_games": 400,
     "match_cap": 4_000,
     "match_elo": [0.0, 10.0],
-    "timed_tc": [3.0, 0.03],
+    # The engine spends at least 50 ms on a move, so a smaller increment ends long games on
+    # time instead of measuring strength.
+    "timed_tc": [3.0, 0.06],
     "timed_cap": 4_000,
     "timed_elo": [-10.0, 0.0],
     "final_games": 4_000,
@@ -158,6 +160,7 @@ def play_match(run: Run, label: str, cand: list[str], base: list[str], limits: r
     batch = max(1, run.config["batch"] // 2)
     scores: list[float] = []
     faults: list[str] = []
+    forfeits = 0
     verdict = None
     games_path = run.hidden / "games" / f"{label}.jsonl.gz"
     games_path.parent.mkdir(parents=True, exist_ok=True)
@@ -168,6 +171,7 @@ def play_match(run: Run, label: str, cand: list[str], base: list[str], limits: r
             for game in match.play(openings[i:i + batch]):
                 out.write(json.dumps(asdict(game)) + "\n")
                 scores.append(game.score)
+                forfeits += game.reason == "time forfeit"
                 if game.fault:
                     faults.append(f"{game.fault}: {game.reason}")
             if faults:
@@ -185,6 +189,8 @@ def play_match(run: Run, label: str, cand: list[str], base: list[str], limits: r
               "elo": None if estimate is None else round(estimate, 1),
               "eloMargin95": elo_margin(scores),
               "limits": limits.label(), "seconds": round(time.time() - started)}
+    if forfeits:
+        result["timeForfeits"] = forfeits
     if faults:
         result["faults"] = faults[:5]
     elif verdict:
@@ -208,6 +214,8 @@ def describe(r: dict) -> str:
     text = f"{r['wins']}-{r['losses']}-{r['draws']} ({r['score']:.1%}, {r['games']} games)"
     if r["elo"] is not None and r["eloMargin95"] is not None:
         text += f", {r['elo']:+.0f} +/-{r['eloMargin95']:.0f} Elo"
+    if r.get("timeForfeits"):
+        text += f", {r['timeForfeits']} lost on time"
     if r.get("faults"):
         text += f", FAULT {r['faults'][0]}"
     return text

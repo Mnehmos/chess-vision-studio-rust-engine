@@ -151,6 +151,7 @@ Protocol constants:
 | `src/bin/search_bench.rs` | Local search benchmark runner. |
 | `src/bin/cvs_bench.rs` | CVS feature benchmark runner. |
 | `src/bin/selfplay.rs` | Self-play data generation. |
+| `src/bin/make_book.rs` | Near-level opening generator for engine matches. |
 
 ### Tests
 

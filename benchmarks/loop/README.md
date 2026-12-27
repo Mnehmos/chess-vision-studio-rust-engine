@@ -36,7 +36,7 @@ processor thread, minus one. Use fewer if the equal-time test shows time forfeit
 | Safety checks | Allowed files only, build, rules-of-chess tests, repeatable search | Fix it and try again; no round is used |
 | Quick screen | 400 games at 40,000 nodes a move | Discarded under 50% |
 | Match test | Up to 4,000 games, sequential test of 0 against +10 Elo | Discarded unless it crosses the upper bound |
-| Equal-time test | Up to 4,000 games at 3+0.03, sequential test of -10 against 0 Elo | Discarded on the lower bound, or under 50% at the cap |
+| Equal-time test | Up to 4,000 games at 3+0.06, sequential test of -10 against 0 Elo | Discarded on the lower bound, or under 50% at the cap |
 
 A kept change is committed on the branch `loop/<run>` and becomes the version to beat. A
 discarded change is saved in `patches/` and removed from the work folder. After every fifth

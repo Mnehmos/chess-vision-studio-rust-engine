@@ -15,5 +15,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install chess==1.11.2
+      - run: pip install chess==2.1.0
       - run: python benchmarks/loop/test_loop.py
