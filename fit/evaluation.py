@@ -33,11 +33,12 @@ def read(path):
             (u16[h + 2] >> 8) / 24.0, row, u16[pair].astype(int), i16[pair + 1].astype(float))
 
 
-def solve(d, use, mix, spread, ridge):
+def normal_equations(d, use, spread):
+    """X'X, and X'y for the search-score and game-result parts of the target."""
     base, cp, res, mg, row, term, val = d
-    target = (1 - mix) * cp + mix * spread * (res - 0.5) - base
+    parts = np.stack([cp - base, spread * (res - 0.5) - base], 1)
     a = np.zeros((2 * TERMS, 2 * TERMS))
-    b = np.zeros(2 * TERMS)
+    b = np.zeros((2 * TERMS, 2))
     rows = np.flatnonzero(use)
     for part in np.array_split(rows, max(1, len(rows) // 20000)):
         lo, hi = part[0], part[-1] + 1
@@ -47,8 +48,13 @@ def solve(d, use, mix, spread, ridge):
         x[row[s] - lo, term[s] + TERMS] = val[s] * (1 - mg[row[s]])
         x[~use[lo:hi]] = 0
         a += x.T @ x
-        b += x.T @ target[lo:hi]
-    return np.linalg.solve(a + ridge * np.eye(2 * TERMS), b)
+        b += x.T @ parts[lo:hi]
+    return a, b
+
+
+def solve(equations, mix, ridge):
+    a, b = equations
+    return np.linalg.solve(a + ridge * np.eye(len(a)), b @ [1 - mix, mix])
 
 
 def predict(d, w):
@@ -79,17 +85,18 @@ def main():
     held = np.arange(count) >= count * 0.9  # rows follow game order, so these games are unseen
     print(f"{count} rows; held-out loss: search {loss(d[1][held], d[2][held]):.4f}, "
           f"handcrafted {loss(d[0][held], d[2][held]):.4f}")
+    train, rest = (normal_equations(d, u, args.spread) for u in (~held, held))
     best = (9.0,)
     for mix in args.mix:
         for ridge in args.ridge:
-            w = solve(d, ~held, mix, args.spread, ridge)
+            w = solve(train, mix, ridge)
             p = predict(d, w)[held]
             score = loss(p, d[2][held])
             print(f"mix {mix} ridge {ridge}: loss {score:.4f}, "
                   f"distance to search {np.abs(p - d[1][held]).mean():.1f} "
                   f"(handcrafted {np.abs(d[0][held] - d[1][held]).mean():.1f})", flush=True)
             best = min(best, (score, mix, ridge))
-    w = solve(d, held | ~held, best[1], args.spread, best[2])
+    w = solve([x + y for x, y in zip(train, rest)], best[1], best[2])
     np.clip(np.round(w.reshape(2, TERMS).T * UNIT), -32000, 32000).astype("<i2").tofile(args.out)
     print("wrote", args.out, "with mix", best[1], "ridge", best[2])
 
