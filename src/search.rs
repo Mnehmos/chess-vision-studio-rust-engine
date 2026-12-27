@@ -302,6 +302,16 @@ impl Searcher {
     /// External stop hook (UCI ponder / async control). The flag is polled
     /// every 1024 nodes in `time_up`; setting it aborts the current iteration
     /// and the search returns the last completed depth's result.
+    /// The engine's own move ordering for `pos` with no TT move, from whatever history the
+    /// searcher currently holds. Read-only with respect to search results: used by self-play
+    /// logging to record how highly the eventual best move was ranked beforehand.
+    pub fn static_order(&mut self, pos: &Position, legal: &[Move], opts: SearchOptions) -> Vec<Move> {
+        self.opts = opts;
+        let mut moves = legal.to_vec();
+        self.order_moves(pos, &mut moves, None, 0);
+        moves
+    }
+
     pub fn set_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
         self.stop = stop;
     }

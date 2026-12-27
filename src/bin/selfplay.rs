@@ -14,6 +14,12 @@
 //! cp labels come from the net instead of the classical eval. The labels
 //! are still play-depth scores; relabel deeper downstream if needed.
 //!
+//! `--nodes N` searches every move at a fixed node budget instead of a fixed depth.
+//! `--log-moves` adds the search record of each position, for learning move ordering:
+//! `best` (the move the search chose, which is also the move played), `quiet` (whether it
+//! was a quiet move), `rank` (its 1-based place in the engine's own ordering BEFORE that
+//! search, without a TT move) and `legal` (how many moves there were).
+//!
 //! Opening: 8 random legal plies, rejected unless |eval| < 300cp at the end
 //! (keeps openings playable). Adjudication: resign when |score| > 900cp for 4
 //! consecutive plies, draw on 3-fold / 50-move / insufficient material /
@@ -52,6 +58,10 @@ fn main() {
     };
     let games: u64 = get("--games").and_then(|s| s.parse().ok()).unwrap_or(1000);
     let depth: u32 = get("--depth").and_then(|s| s.parse().ok()).unwrap_or(6);
+    let nodes: Option<u64> = get("--nodes").map(|s| s.parse().expect("--nodes"));
+    let log_moves = args.iter().any(|a| a == "--log-moves");
+    // With a node budget the depth is only a ceiling.
+    let depth = if nodes.is_some() && get("--depth").is_none() { 60 } else { depth };
     let threads: usize = get("--threads").and_then(|s| s.parse().ok()).unwrap_or(12);
     let seed: u64 = get("--seed")
         .and_then(|s| s.parse().ok())
@@ -110,7 +120,7 @@ fn main() {
                         played.fetch_sub(1, Ordering::Relaxed);
                         break;
                     }
-                    if let Some((rows, n)) = play_one(&mut searcher, &mut rng, depth) {
+                    if let Some((rows, n)) = play_one(&mut searcher, &mut rng, depth, nodes, log_moves) {
                         positions.fetch_add(n, Ordering::Relaxed);
                         let mut f = file.lock().unwrap();
                         f.write_all(rows.as_bytes()).unwrap();
@@ -138,7 +148,13 @@ fn main() {
 
 /// Plays one game; returns (jsonl rows, row count) or None if the random
 /// opening was rejected.
-fn play_one(searcher: &mut Searcher, rng: &mut Rng, depth: u32) -> Option<(String, u64)> {
+fn play_one(
+    searcher: &mut Searcher,
+    rng: &mut Rng,
+    depth: u32,
+    nodes: Option<u64>,
+    log_moves: bool,
+) -> Option<(String, u64)> {
     let mut pos = Position::from_fen(START_FEN).unwrap();
     // Random opening: 8 plies.
     for _ in 0..8 {
@@ -150,11 +166,12 @@ fn play_one(searcher: &mut Searcher, rng: &mut Rng, depth: u32) -> Option<(Strin
     }
     let opts = SearchOptions {
         depth,
+        max_nodes: nodes,
         ..Default::default()
     };
     let mut rows = String::new();
     let mut n_rows: u64 = 0;
-    let mut fens: Vec<(String, i32)> = Vec::with_capacity(160);
+    let mut fens: Vec<(String, i32, String)> = Vec::with_capacity(160);
     let mut resign_streak = 0i32;
     let mut hashes: Vec<u64> = vec![pos.hash];
     let result: f64;
@@ -187,6 +204,11 @@ fn play_one(searcher: &mut Searcher, rng: &mut Rng, depth: u32) -> Option<(Strin
             result = 0.5;
             break;
         }
+        let order = if log_moves {
+            searcher.static_order(&pos, &legal, opts)
+        } else {
+            Vec::new()
+        };
         let r = searcher.search(&mut pos.clone(), opts);
         let Some(mv) = r.best_move else {
             result = 0.5;
@@ -198,7 +220,17 @@ fn play_one(searcher: &mut Searcher, rng: &mut Rng, depth: u32) -> Option<(Strin
             -r.score_cp
         };
         if white_cp.abs() < MATE_THRESHOLD && !in_check(&pos) {
-            fens.push((pos.to_fen(), white_cp));
+            let extra = match order.iter().position(|&m| m == mv) {
+                Some(i) => format!(
+                    ",\"best\":\"{}\",\"quiet\":{},\"rank\":{},\"legal\":{}",
+                    mv.to_uci(),
+                    !mv.flag.is_capture() && mv.flag.promo_piece().is_none(),
+                    i + 1,
+                    order.len()
+                ),
+                None => String::new(),
+            };
+            fens.push((pos.to_fen(), white_cp, extra));
         }
         if r.score_cp > 900 || r.score_cp < -900 {
             resign_streak += 1;
@@ -217,9 +249,9 @@ fn play_one(searcher: &mut Searcher, rng: &mut Rng, depth: u32) -> Option<(Strin
         pos.make(mv);
         hashes.push(pos.hash);
     }
-    for (fen, cp) in fens {
+    for (fen, cp, extra) in fens {
         rows.push_str(&format!(
-            "{{\"fen\":\"{fen}\",\"cp\":{cp},\"res\":{result}}}\n"
+            "{{\"fen\":\"{fen}\",\"cp\":{cp},\"res\":{result}{extra}}}\n"
         ));
         n_rows += 1;
     }
