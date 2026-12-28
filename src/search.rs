@@ -28,6 +28,7 @@ use std::time::Instant;
 mod eval_adapter;
 mod ordering;
 mod qsearch;
+mod quiet_prior;
 mod root;
 mod smp;
 mod stability;
