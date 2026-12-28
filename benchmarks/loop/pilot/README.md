@@ -16,23 +16,42 @@ The evaluation weights are the exact solution of a ridge regression (`fit/evalua
 the ordering table comes from a counting update (`fit/ordering.py`). Neither uses a neural
 net, gradient descent or Stockfish.
 
-## Final test (unfinished)
+## Final test
 
-Native Stockfish 16 with `UCI_LimitStrength`, 10+0.1, 200 games a match, sealed openings, both
-engines with `--smarttime`, 4 games at once on a 4-thread cloud machine.
+Openings no round had used; results are the new engine's score with 95% ranges.
+
+| Opponent | Limit | Games | Score | Elo |
+|---|---|---:|---:|---:|
+| Flagship with its net | 40,000 nodes | 400 | 83.4% | +280 ± 43 |
+| Flagship with its net | 10+0.1 | 400 | 79.5% | +235 ± 39 |
+| Starting version | 40,000 nodes | 1,000 | 93.7% | +468 ± 39 |
+| Starting version | 10+0.1 | 400 | 93.6% | +467 ± 65 |
+
+Native Stockfish 16 with `UCI_LimitStrength`, 10+0.1, 200 games a match, both engines with
+`--smarttime`:
 
 | Stockfish level | New no-net engine | Flagship with its net |
 |---:|---:|---:|
 | 2200 | not planned | 51.5% |
 | 2400 | 66.2% | 42.2% |
-| 2600 | 53.5% | stopped after 120 of 200 games |
-| 2800, 3000 | not played | not played |
+| 2600 | 53.5% | 29.0% |
+| 2800 | 23.2% | 10.2% |
+| 3000 | 11.2% | not planned |
 
-Fitted over the finished matches, that is about 2575 ± 35 for the new engine and 2275 ± 35 for
-the flagship. The ranges cover chance in the games only. These are not comparable with the 2594
-in `benchmarks/ANCHOR_2026-09-11.md`: that test did not record its Stockfish version, used other
-openings and hardware, and adjudicated games early.
+**The new engine is about 2600 on this scale and the flagship about 2230 to 2330.** Two methods
+give each figure:
 
-The test stopped at the cloud workspace's two-hour limit. The sizes of the remaining matches
-were reduced before it began; `ledger.jsonl` has the note. Finished matches are in
-`final-partial.json`.
+| | Where it would score 50% (as in September) | Best fit over all four matches |
+|---|---:|---:|
+| New engine | 2623 | 2588 ± 27 |
+| Flagship | 2232 | 2334 ± 30 |
+
+The methods disagree because scores change more slowly between levels than the Elo formula
+predicts, most of all for the flagship. The ranges cover chance in the games only. The results
+are not comparable with the 2594 in `benchmarks/ANCHOR_2026-09-11.md`: that test did not record
+its Stockfish version, used other openings and hardware, and adjudicated games early.
+
+It ran four games at once on a 4-thread cloud machine. No game was lost on time and neither side
+broke the rules. The match sizes were reduced before it began (see the note in `ledger.jsonl`).
+The test ran in four parts because of a two-hour limit; one match, the flagship against 2600,
+was cut off after 120 games at 30.0% and replayed in full. Raw totals are in `final.json`.

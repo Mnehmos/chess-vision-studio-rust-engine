@@ -549,8 +549,13 @@ def cmd_final(args) -> None:
     results = run.state.setdefault("final_results", {})
     run.save()
 
+    played = 0
     for name, (engine, opponent, limits, openings) in final_plan(run, args.stockfish).items():
         if name not in results:
+            if args.matches and played == args.matches:
+                print("Stopping here as asked. Run final again for the remaining matches.")
+                return
+            played += 1
             results[name] = play_match(run, f"final-{name}", engine, opponent, limits, openings)
             run.save()
             print(f"{name}: {describe(results[name])}", flush=True)
@@ -584,6 +589,7 @@ def main(argv=None) -> int:
     command("status", cmd_status, "show every round so far")
     p = command("final", cmd_final, "measure the total gain on the sealed openings, once")
     p.add_argument("--stockfish")
+    p.add_argument("--matches", type=int, help="stop after this many matches; run again for more")
     args = ap.parse_args(argv)
     try:
         args.fn(args)

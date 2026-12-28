@@ -140,7 +140,7 @@ class Final(unittest.TestCase):
             run.config = dict(loop.DEFAULTS)
             run.state = {"final_done": False, "best_commit": "b", "start_commit": "a"}
             run.load = lambda: run
-            args = mock.Mock(run="t", stockfish=None)
+            args = mock.Mock(run="t", stockfish=None, matches=None)
             won = {"wins": 1, "losses": 0, "draws": 0, "score": 1.0, "games": 1,
                    "elo": None, "eloMargin95": None}
             played = []

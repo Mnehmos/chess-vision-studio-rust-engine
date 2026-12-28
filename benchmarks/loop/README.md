@@ -54,7 +54,7 @@ with its neural net 1,000 of each.
 With `--stockfish`, Stockfish limited to four strengths plays 200 games at 10+0.1 against the
 best version (2400 to 3000 Elo) and against the flagship (2200 to 2800). Those games use
 `--smarttime`, as in `benchmarks/ANCHOR_2026-09-11.md`. If the test is interrupted, run the same command
-again: finished matches are kept and the rest are played.
+again: finished matches are kept and the rest are played. `--matches 3` stops after three.
 
 ## What this does not enforce
 
