@@ -1,69 +1,69 @@
 {
-  "id": "r0.no-net.default-weights",
-  "description": "The Rust engine run with no arguments: neural net off, handcrafted evaluation (material, piece-square tables, bishop pair, tempo) on its default weights, every search switch at its source default.",
-  "sourceCommit": "91df20b888efb906e3b168207ae3bbda06ee5b00",
+  "id": "r1.no-net.pilot-round-4",
+  "description": "The Rust engine run with no arguments: neural net off, handcrafted evaluation plus the terms and the quiet-move ordering learned in the pilot run, every search switch at its source default.",
+  "sourceCommit": "ff2ae6db20fbfa431869888e6a7d7adc1c5d8cbd",
   "engineArgs": [],
   "signature": {
     "nodes": 40000,
     "positions": [
       {
         "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-        "best": "b1c3",
-        "score": "cp 10",
-        "depth": 8
+        "best": "e2e4",
+        "score": "cp 24",
+        "depth": 7
       },
       {
         "fen": "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
         "best": "e2a6",
-        "score": "cp 40",
+        "score": "cp -44",
         "depth": 5
       },
       {
         "fen": "4r1k1/1p3pp1/p1p3rp/P1Qnq3/1PB5/4P3/5PPP/3R1RK1 b - - 5 27",
-        "best": "e5e4",
-        "score": "cp 25",
+        "best": "e8d8",
+        "score": "cp -29",
         "depth": 6
       },
       {
         "fen": "r1b3nr/1pp1bkpp/p1n5/1q3p2/3P4/B1PNQ1P1/P4PBP/RN2R1K1 b - - 0 1",
         "best": "e7d6",
-        "score": "cp -82",
-        "depth": 6
+        "score": "cp -385",
+        "depth": 5
       },
       {
         "fen": "5r2/pp5R/1kp3p1/6b1/4P1b1/1BNP2P1/PPP4P/1K6 w - - 1 22",
         "best": "h7f7",
-        "score": "cp 342",
-        "depth": 7
+        "score": "cp 351",
+        "depth": 9
       },
       {
         "fen": "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
-        "best": "f6e8",
-        "score": "cp 23",
-        "depth": 6
+        "best": "g3g6",
+        "score": "mate 2",
+        "depth": 2
       },
       {
         "fen": "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1",
-        "best": "c1d1",
-        "score": "cp 184",
-        "depth": 12
+        "best": "c1c8",
+        "score": "cp 443",
+        "depth": 10
       },
       {
         "fen": "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
-        "best": "h1h8",
-        "score": "cp 1066",
+        "best": "a1a8",
+        "score": "cp 1265",
         "depth": 10
       },
       {
         "fen": "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
         "best": "d2d4",
-        "score": "cp 50",
+        "score": "cp 71",
         "depth": 7
       },
       {
         "fen": "8/P7/8/8/8/8/k6K/8 w - - 0 1",
         "best": "a7a8q",
-        "score": "cp 987",
+        "score": "cp 1151",
         "depth": 9
       }
     ]

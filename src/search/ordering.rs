@@ -12,7 +12,8 @@ pub(super) struct OrderCtx {
     killers: [Option<Move>; 2],
     counter: Option<Move>,
     ch_key: Option<(Piece, u8)>,
-    prior: super::quiet_prior::PriorCtx,
+    /// Learned quiet prior; None when a neural net evaluates, which it was not tested with.
+    prior: Option<super::quiet_prior::PriorCtx>,
 }
 
 impl Searcher {
@@ -419,7 +420,7 @@ impl Searcher {
         } else {
             None
         };
-        let prior = super::quiet_prior::PriorCtx::new(pos);
+        let prior = self.nnue.is_none().then(|| super::quiet_prior::PriorCtx::new(pos));
         OrderCtx { side, pkey, killers, counter, ch_key, prior }
     }
 
@@ -455,8 +456,8 @@ impl Searcher {
             return 699_999 + self.lane_bonus(pos, *m, ply);
         }
         let mut s = self.history[Self::history_idx(side, *m)] + self.lane_bonus(pos, *m, ply);
-        if let Some((_, mp)) = pos.piece_at(m.from) {
-            s += ctx.prior.score(pos, mp, *m) * PRIOR_WEIGHT / 1024;
+        if let (Some(prior), Some((_, mp))) = (&ctx.prior, pos.piece_at(m.from)) {
+            s += prior.score(pos, mp, *m) * PRIOR_WEIGHT / 1024;
         }
         // Root safe-quiet boost (--rootsafequiet): targets the measured #1 weakness
         // (missed-safe-quiet, 57-58% of POSITIONAL/KING_DEFENSE misses vs SF-d24).
