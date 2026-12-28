@@ -47,10 +47,14 @@ evaluation or search choices can fail on a kept change, so update them before me
 
 ## Measuring the gain
 
-`final` can run once per run. It plays the best version against the start on openings no
-round has used: 4,000 games at 40,000 nodes a move (about +/-10 Elo) and 1,000 at 10+0.1. It
-also plays the flagship with its neural net, and Stockfish at four strength limits if you
-pass `--stockfish`.
+`final` can run once per run, on openings no round has used. The best version plays the start
+4,000 games at 40,000 nodes a move (about +/-10 Elo) and 1,000 at 10+0.1, and the flagship
+with its neural net 1,000 of each.
+
+With `--stockfish`, Stockfish limited to four strengths plays 200 games at 10+0.1 against the
+best version (2400 to 3000 Elo) and against the flagship (2200 to 2800). Those games use
+`--smarttime`, as in `benchmarks/ANCHOR_2026-09-11.md`. If the test is interrupted, run the same command
+again: finished matches are kept and the rest are played.
 
 ## What this does not enforce
 

@@ -132,5 +132,39 @@ class Rounds(unittest.TestCase):
         self.assertAlmostEqual(loop.elo_margin(scores), 9.9, delta=0.2)
 
 
+class Final(unittest.TestCase):
+    def test_an_interrupted_final_goes_on_with_unfinished_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = loop.Run("t")
+            run.dir, run.ledger_path = Path(tmp), Path(tmp) / "ledger.jsonl"
+            run.config = dict(loop.DEFAULTS)
+            run.state = {"final_done": False, "best_commit": "b", "start_commit": "a"}
+            run.load = lambda: run
+            args = mock.Mock(run="t", stockfish=None)
+            won = {"wins": 1, "losses": 0, "draws": 0, "score": 1.0, "games": 1,
+                   "elo": None, "eloMargin95": None}
+            played = []
+
+            def play(run, label, *rest):
+                played.append(label)
+                if len(played) == 2:
+                    raise KeyboardInterrupt
+                return dict(won)
+
+            plan = {n: ([], [], None, []) for n in ("x", "y")}
+            with mock.patch.object(loop, "Run", lambda name: run), \
+                    mock.patch.object(loop, "final_plan", lambda *a: plan), \
+                    mock.patch.object(loop, "play_match", play), mock.patch("builtins.print"):
+                with self.assertRaises(KeyboardInterrupt):
+                    loop.cmd_final(args)
+                self.assertFalse(run.state["final_done"])
+                with self.assertRaises(loop.Refused):
+                    loop.cmd_round(args)
+                loop.cmd_final(args)
+                self.assertEqual(played, ["final-x", "final-y", "final-y"])
+                with self.assertRaises(loop.Refused):
+                    loop.cmd_final(args)
+
+
 if __name__ == "__main__":
     unittest.main()

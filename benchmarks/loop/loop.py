@@ -51,6 +51,9 @@ DEFAULTS = {
     "final_games": 4_000,
     "final_tc": [10.0, 0.1],
     "final_timed_games": 1_000,
+    # Stockfish strength limits each engine meets in the final test, and games at each.
+    "anchor_levels": {"best": [2400, 2600, 2800, 3000], "flagship": [2200, 2400, 2600, 2800]},
+    "anchor_games": 200,
     "check_every_kept": 5,
     "check_games": 1_000,
     "batch": 120,
@@ -106,7 +109,8 @@ class Run:
     def load(self) -> "Run":
         if not (self.dir / "state.json").exists():
             raise Refused(f"no finished setup for run {self.name!r}: use init first")
-        self.config = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
+        # Settings added after a run began take their defaults.
+        self.config = DEFAULTS | json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         self.state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
         return self
 
@@ -278,10 +282,10 @@ def make_config(overrides: list[str]) -> dict:
             raise Refused(f"unknown setting {key!r}; known: {', '.join(DEFAULTS)}")
         config[key] = json.loads(value)
     for key in ("screen_games", "match_cap", "timed_cap", "check_games", "final_games",
-                "final_timed_games", "batch"):
+                "final_timed_games", "anchor_games", "batch"):
         if config[key] < 2 or config[key] % 2:
             raise Refused(f"{key} must be a positive even number")
-    if max(config["final_games"], config["final_timed_games"]) // 2 > config["sealed_openings"]:
+    if max(config["final_games"], config["final_timed_games"], config["anchor_games"]) // 2 > config["sealed_openings"]:
         raise Refused("sealed_openings is too small for the final test")
     if max(config[k] for k in ("screen_games", "match_cap", "timed_cap", "check_games")) // 2 \
             > config["openings"]:
@@ -361,8 +365,8 @@ def changed_paths(run: Run) -> list[str]:
 def cmd_round(args) -> None:
     run = Run(args.run).load()
     cfg, state = run.config, run.state
-    if state["final_done"]:
-        raise Refused("the final test has been run, so this run is closed")
+    if state["final_done"] or "final_matches" in state:
+        raise Refused("the final test has been started, so this run is closed")
     if state["round"] >= cfg["rounds"]:
         raise Refused(f"all {cfg['rounds']} rounds are used; run final")
 
@@ -498,15 +502,9 @@ def cmd_status(args) -> None:
                 print(f"  final {name}: {describe(r)}")
 
 
-def cmd_final(args) -> None:
-    run = Run(args.run).load()
+def final_plan(run: Run, stockfish: str | None) -> dict[str, tuple]:
+    """Every match of the final test: name -> (engine, opponent, limits, openings)."""
     cfg = run.config
-    if run.state["final_done"]:
-        raise Refused("the final test was already run; its openings are no longer unseen")
-    if run.state["best_commit"] == run.state["start_commit"]:
-        raise Refused("no change was kept, so there is nothing to measure")
-    if args.stockfish and not Path(args.stockfish).is_file():
-        raise Refused(f"no Stockfish at {args.stockfish}")
     sealed = run.sealed()
     best, start = [str(run.binary("best"))], [str(run.binary("start"))]
     flagship = [*start, "--nnue", str(REPO / "nets/matrix-raw.json"),
@@ -515,22 +513,49 @@ def cmd_final(args) -> None:
     fixed = referee.Limits(nodes=cfg["nodes"])
     timed = referee.Limits(base=cfg["final_tc"][0], inc=cfg["final_tc"][1])
     short = sealed[:cfg["final_timed_games"] // 2]
-    run.state["final_done"] = True
+    plan = {}
+    if stockfish:
+        pairs = cfg["anchor_games"] // 2
+        engines = {"best": best, "flagship": flagship}
+        for elo in sorted({e for levels in cfg["anchor_levels"].values() for e in levels}):
+            opponent = [stockfish, "option:UCI_LimitStrength=true", f"option:UCI_Elo={elo}"]
+            at = elo // 200 * pairs % len(sealed)
+            openings = (sealed + sealed)[at:at + min(pairs, len(sealed))]
+            for name, engine in engines.items():
+                if elo in cfg["anchor_levels"][name]:
+                    # The same time management as benchmarks/ANCHOR_2026-09-11.md.
+                    plan[f"{name}_vs_sf{elo}"] = ([*engine, "--smarttime"], opponent, timed,
+                                                  openings)
+    plan["best_vs_flagship"] = (best, flagship, fixed, short)
+    plan["best_vs_flagship_clock"] = (best, flagship, timed, short)
+    plan["best_vs_start"] = (best, start, fixed, sealed[:cfg["final_games"] // 2])
+    plan["best_vs_start_clock"] = (best, start, timed, short)
+    return plan
+
+
+def cmd_final(args) -> None:
+    run = Run(args.run).load()
+    if run.state["final_done"]:
+        raise Refused("the final test was already run; its openings are no longer unseen")
+    if run.state["best_commit"] == run.state["start_commit"]:
+        raise Refused("no change was kept, so there is nothing to measure")
+    if args.stockfish and not Path(args.stockfish).is_file():
+        raise Refused(f"no Stockfish at {args.stockfish}")
+    names = list(final_plan(run, args.stockfish))
+    # Fix the list of matches before the first game. From here on no round can run, and an
+    # interrupted test goes on with the matches it has not finished.
+    if run.state.setdefault("final_matches", names) != names:
+        raise Refused("this final test was started with a different set of matches")
+    results = run.state.setdefault("final_results", {})
     run.save()
 
-    results = {}
-    results["best_vs_start"] = play_match(run, "final-nodes", best, start, fixed,
-                                          sealed[:cfg["final_games"] // 2])
-    results["best_vs_start_clock"] = play_match(run, "final-clock", best, start, timed, short)
-    results["best_vs_flagship"] = play_match(run, "final-flagship", best, flagship, fixed, short)
-    if args.stockfish:
-        for i, elo in enumerate((2000, 2200, 2400, 2600)):
-            opponent = [args.stockfish, "option:UCI_LimitStrength=true", f"option:UCI_Elo={elo}"]
-            at = i * 100 % len(sealed)
-            openings = (sealed + sealed)[at:at + min(100, len(sealed))]
-            for name, engine in (("start", start), ("best", best)):
-                results[f"{name}_vs_sf{elo}"] = play_match(
-                    run, f"final-{name}-sf{elo}", engine, opponent, timed, openings)
+    for name, (engine, opponent, limits, openings) in final_plan(run, args.stockfish).items():
+        if name not in results:
+            results[name] = play_match(run, f"final-{name}", engine, opponent, limits, openings)
+            run.save()
+            print(f"{name}: {describe(results[name])}", flush=True)
+    run.state["final_done"] = True
+    run.save()
     run.log({"event": "final", "best": run.state["best_commit"], "results": results})
     for name, r in results.items():
         print(f"{name}: {describe(r)}")
