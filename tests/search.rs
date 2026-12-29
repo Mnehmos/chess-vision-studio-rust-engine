@@ -188,6 +188,8 @@ fn r33_d4_forensic_avoids_the_quiet_refuted_bf7() {
 #[test]
 fn r35_tt_preserves_move_and_score() {
     // The TT is a cache, not a behavior change: same best move + score on a battery.
+    // Checked on the net's search, whose table is a pure cache.
+    let opts = |d, q, t| SearchOptions { nonet_search: false, ..opts(d, q, t) };
     let battery = [
         (
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",

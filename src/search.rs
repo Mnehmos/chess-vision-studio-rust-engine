@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod eval_adapter;
+mod nonet;
 mod ordering;
 mod qsearch;
 mod quiet_prior;
@@ -242,6 +243,8 @@ pub struct Searcher {
     /// Fixed-node diagnostic budget (INV-2). When set, `time_up()` stops the search
     /// deterministically once `tel.nodes` reaches it. Set from `opts.max_nodes` per call.
     max_nodes: Option<u64>,
+    /// The no-net search and its tables, made on first use.
+    nonet: Option<Box<nonet::NoNet>>,
 }
 
 impl Searcher {
@@ -284,6 +287,7 @@ impl Searcher {
             root_progress: None,
             abort_reason: None,
             max_nodes: None,
+            nonet: None,
         }
     }
 
@@ -436,6 +440,19 @@ impl Searcher {
                     }
                 }
             }
+        }
+
+        if self.nnue.is_none()
+            && self.helper_nnue.is_none()
+            && self.rung2.is_none()
+            && opts.nonet_search
+            && opts.use_tt
+            && !opts.root_diagnostics
+        {
+            let nonet = self.nonet.get_or_insert_with(|| Box::new(nonet::NoNet::new()));
+            let tb = if opts.syzygy { self.tb.clone() } else { None };
+            nonet.set_limits(self.root_scope, tb, self.stop.clone());
+            return nonet.search(pos, opts);
         }
 
         let mut result = SearchResult {

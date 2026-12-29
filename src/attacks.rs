@@ -1,8 +1,7 @@
 //! Attack generation. Leaper attacks (pawn/knight/king) are precomputed tables;
-//! sliding attacks (bishop/rook/queen) use the classical ray method with a blocker
-//! bitscan (no magics yet — correctness first, decent speed).
+//! sliding attacks (bishop/rook/queen) use a table indexed with BMI2 bit extraction, or the
+//! classical ray method where that instruction is missing.
 use crate::{Color, Piece, Position};
-use std::sync::OnceLock;
 
 // Direction order: 0=N 1=S 2=E 3=W 4=NE 5=NW 6=SE 7=SW. (file_delta, rank_delta)
 const DIRS: [(i8, i8); 8] = [
@@ -18,125 +17,156 @@ const DIRS: [(i8, i8); 8] = [
 // Whether a direction increases the square index (use lsb for the nearest blocker).
 const POSITIVE: [bool; 8] = [true, false, true, false, true, true, false, false];
 
-struct Tables {
-    knight: [u64; 64],
-    king: [u64; 64],
-    pawn: [[u64; 64]; 2], // [color][square]
-    rays: [[u64; 64]; 8], // [dir][square]
+const fn on(f: i32, r: i32) -> bool {
+    f >= 0 && f < 8 && r >= 0 && r < 8
 }
 
-static TABLES: OnceLock<Tables> = OnceLock::new();
-
-fn tables() -> &'static Tables {
-    TABLES.get_or_init(build_tables)
-}
-
-fn build_tables() -> Tables {
-    let mut knight = [0u64; 64];
-    let mut king = [0u64; 64];
-    let mut pawn = [[0u64; 64]; 2];
-    let mut rays = [[0u64; 64]; 8];
-
-    let on = |f: i32, r: i32| (0..8).contains(&f) && (0..8).contains(&r);
-    let bit = |f: i32, r: i32| 1u64 << (r * 8 + f);
-
-    for sq in 0..64i32 {
-        let f = sq % 8;
-        let r = sq / 8;
-
-        // Knight.
-        for (df, dr) in [
-            (1, 2),
-            (2, 1),
-            (2, -1),
-            (1, -2),
-            (-1, -2),
-            (-2, -1),
-            (-2, 1),
-            (-1, 2),
-        ] {
-            if on(f + df, r + dr) {
-                knight[sq as usize] |= bit(f + df, r + dr);
+const fn leaper(deltas: &[(i8, i8)]) -> [u64; 64] {
+    let mut out = [0u64; 64];
+    let mut sq = 0;
+    while sq < 64 {
+        let mut i = 0;
+        while i < deltas.len() {
+            let f = sq % 8 + deltas[i].0 as i32;
+            let r = sq / 8 + deltas[i].1 as i32;
+            if on(f, r) {
+                out[sq as usize] |= 1 << (r * 8 + f);
             }
+            i += 1;
         }
-        // King.
-        for df in -1..=1 {
-            for dr in -1..=1 {
-                if (df != 0 || dr != 0) && on(f + df, r + dr) {
-                    king[sq as usize] |= bit(f + df, r + dr);
+        sq += 1;
+    }
+    out
+}
+
+const fn build_rays() -> [[u64; 64]; 8] {
+    let mut rays = [[0u64; 64]; 8];
+    let mut d = 0;
+    while d < 8 {
+        let mut sq = 0i32;
+        while sq < 64 {
+            let (df, dr) = (DIRS[d].0 as i32, DIRS[d].1 as i32);
+            let (mut f, mut r) = (sq % 8 + df, sq / 8 + dr);
+            while on(f, r) {
+                rays[d][sq as usize] |= 1 << (r * 8 + f);
+                f += df;
+                r += dr;
+            }
+            sq += 1;
+        }
+        d += 1;
+    }
+    rays
+}
+
+static KNIGHT: [u64; 64] =
+    leaper(&[(1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2)]);
+static KING: [u64; 64] = leaper(&DIRS);
+static PAWN: [[u64; 64]; 2] = [leaper(&[(-1, 1), (1, 1)]), leaper(&[(-1, -1), (1, -1)])];
+const RAY_TABLE: [[u64; 64]; 8] = build_rays();
+static RAYS: [[u64; 64]; 8] = RAY_TABLE;
+
+#[inline(always)]
+pub fn knight_attacks(sq: u8) -> u64 {
+    KNIGHT[(sq & 63) as usize]
+}
+#[inline(always)]
+pub fn king_attacks(sq: u8) -> u64 {
+    KING[(sq & 63) as usize]
+}
+#[inline(always)]
+pub fn pawn_attacks(color: Color, sq: u8) -> u64 {
+    PAWN[color.index()][(sq & 63) as usize]
+}
+
+/// Attacks along one ray, stopping at the first blocker.
+const fn ray(dir: usize, sq: u8, occ: u64) -> u64 {
+    let attack = RAYS_REF[dir][sq as usize];
+    let blockers = attack & occ;
+    if blockers == 0 {
+        return attack;
+    }
+    let blocker = if POSITIVE[dir] {
+        blockers.trailing_zeros()
+    } else {
+        63 - blockers.leading_zeros()
+    };
+    attack ^ RAYS_REF[dir][blocker as usize]
+}
+const RAYS_REF: &[[u64; 64]; 8] = &RAY_TABLE;
+
+const fn slide(first_dir: usize, sq: u8, occ: u64) -> u64 {
+    ray(first_dir, sq, occ)
+        | ray(first_dir + 1, sq, occ)
+        | ray(first_dir + 2, sq, occ)
+        | ray(first_dir + 3, sq, occ)
+}
+
+/// Slider attacks looked up by the relevant blockers, gathered with the BMI2 bit-extract
+/// instruction. Machines without it use the ray method, which gives the same answers.
+#[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+mod lookup {
+    use super::*;
+    use std::sync::LazyLock;
+
+    pub struct Sliders {
+        mask: [u64; 64],
+        base: [u32; 64],
+        table: Vec<u64>,
+    }
+
+    fn build(first_dir: usize) -> Sliders {
+        let mut s = Sliders { mask: [0; 64], base: [0; 64], table: Vec::new() };
+        for sq in 0..64u8 {
+            // The last square of a ray never changes the attack set.
+            let mut mask = 0;
+            for dir in first_dir..first_dir + 4 {
+                let full = RAYS[dir][sq as usize];
+                if full != 0 {
+                    let last = if POSITIVE[dir] { 63 - full.leading_zeros() } else { full.trailing_zeros() };
+                    mask |= full & !(1u64 << last);
                 }
             }
-        }
-        // Pawn captures.
-        if on(f - 1, r + 1) {
-            pawn[Color::White.index()][sq as usize] |= bit(f - 1, r + 1);
-        }
-        if on(f + 1, r + 1) {
-            pawn[Color::White.index()][sq as usize] |= bit(f + 1, r + 1);
-        }
-        if on(f - 1, r - 1) {
-            pawn[Color::Black.index()][sq as usize] |= bit(f - 1, r - 1);
-        }
-        if on(f + 1, r - 1) {
-            pawn[Color::Black.index()][sq as usize] |= bit(f + 1, r - 1);
-        }
-        // Rays.
-        for (d, (df, dr)) in DIRS.iter().enumerate() {
-            let (mut cf, mut cr) = (f + *df as i32, r + *dr as i32);
-            while on(cf, cr) {
-                rays[d][sq as usize] |= bit(cf, cr);
-                cf += *df as i32;
-                cr += *dr as i32;
+            s.mask[sq as usize] = mask;
+            s.base[sq as usize] = s.table.len() as u32;
+            for index in 0..1u64 << mask.count_ones() {
+                let occ = unsafe { core::arch::x86_64::_pdep_u64(index, mask) };
+                s.table.push(slide(first_dir, sq, occ));
             }
         }
+        s
     }
 
-    Tables {
-        knight,
-        king,
-        pawn,
-        rays,
+    pub static ROOK: LazyLock<Sliders> = LazyLock::new(|| build(0));
+    pub static BISHOP: LazyLock<Sliders> = LazyLock::new(|| build(4));
+
+    #[inline(always)]
+    pub fn get(s: &Sliders, sq: u8, occ: u64) -> u64 {
+        let sq = (sq & 63) as usize;
+        // SAFETY: BMI2 is enabled for this build, and the extract of `mask` is below the
+        // number of entries pushed for this square.
+        unsafe {
+            let i = core::arch::x86_64::_pext_u64(occ, s.mask[sq]) as usize;
+            *s.table.get_unchecked(s.base[sq] as usize + i)
+        }
     }
 }
 
-#[inline]
-pub fn knight_attacks(sq: u8) -> u64 {
-    tables().knight[sq as usize]
-}
-#[inline]
-pub fn king_attacks(sq: u8) -> u64 {
-    tables().king[sq as usize]
-}
-#[inline]
-pub fn pawn_attacks(color: Color, sq: u8) -> u64 {
-    tables().pawn[color.index()][sq as usize]
-}
-
-#[inline]
-fn ray(dir: usize, sq: u8, occ: u64) -> u64 {
-    let t = tables();
-    let mut attack = t.rays[dir][sq as usize];
-    let blockers = attack & occ;
-    if blockers != 0 {
-        let blocker_sq = if POSITIVE[dir] {
-            blockers.trailing_zeros()
-        } else {
-            63 - blockers.leading_zeros()
-        };
-        attack ^= t.rays[dir][blocker_sq as usize];
-    }
-    attack
-}
-
-#[inline]
+#[inline(always)]
 pub fn bishop_attacks(sq: u8, occ: u64) -> u64 {
-    ray(4, sq, occ) | ray(5, sq, occ) | ray(6, sq, occ) | ray(7, sq, occ)
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    return lookup::get(&lookup::BISHOP, sq, occ);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    return slide(4, sq, occ);
 }
-#[inline]
+#[inline(always)]
 pub fn rook_attacks(sq: u8, occ: u64) -> u64 {
-    ray(0, sq, occ) | ray(1, sq, occ) | ray(2, sq, occ) | ray(3, sq, occ)
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    return lookup::get(&lookup::ROOK, sq, occ);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    return slide(0, sq, occ);
 }
-#[inline]
+#[inline(always)]
 pub fn queen_attacks(sq: u8, occ: u64) -> u64 {
     bishop_attacks(sq, occ) | rook_attacks(sq, occ)
 }
@@ -170,38 +200,30 @@ pub fn is_square_attacked(pos: &Position, sq: u8, by: Color, occ: u64) -> bool {
     attackers_of(&pos.pieces, sq, by, occ) != 0
 }
 
-/// Squares strictly between `a` and `b` on their shared rank/file/diagonal (0 if
-/// not aligned). Uses the attack tables: bishop_attacks(a, just_b) reaches every
-/// diagonal square from a up to b (b blocks), and the same from b — their AND is
-/// exactly the between squares. Same for rook lines.
-
-/// Squares strictly between `a` and `b` on their shared rank, file, or diagonal.
-/// Returns 0 if the squares are not aligned. The "attack intersection trick"
-/// (`attacks(a, blocker=b) & attacks(b, blocker=a)`) works ONLY when a and b are
-/// actually aligned — for non-aligned pairs the intersection can be nonzero due
-/// to crossing rays, producing false "pinned" pieces and perft failures.
-pub fn between_mask(a: u8, b: u8) -> u64 {
-    let af = (a % 8) as i32;
-    let ar = (a / 8) as i32;
-    let bf = (b % 8) as i32;
-    let br = (b / 8) as i32;
-    let df = bf - af;
-    let dr = br - ar;
-    // Must share a rank, file, or diagonal
-    if df != 0 && dr != 0 && df.abs() != dr.abs() { return 0; }
-    if a == b { return 0; }
-    // Step direction
-    let sf = if df > 0 { 1i32 } else if df < 0 { -1i32 } else { 0 };
-    let sr = if dr > 0 { 1i32 } else if dr < 0 { -1i32 } else { 0 };
-    // Walk from a toward b, collecting squares strictly between
-    let mut result = 0u64;
-    let mut f = af + sf;
-    let mut r = ar + sr;
-    while (f, r) != (bf, br) {
-        result |= 1u64 << ((r * 8 + f) as u8);
-        f += sf;
-        r += sr;
+const fn build_between() -> [[u64; 64]; 64] {
+    let mut out = [[0u64; 64]; 64];
+    let mut a = 0;
+    while a < 64 {
+        let mut d = 0;
+        while d < 8 {
+            let mut rest = RAY_TABLE[d][a];
+            while rest != 0 {
+                let b = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                // What the ray from `a` covers up to and including `b`, minus `b`.
+                out[a][b] = RAY_TABLE[d][a] & !RAY_TABLE[d][b] & !(1 << b);
+            }
+            d += 1;
+        }
+        a += 1;
     }
-    result
+    out
 }
+static BETWEEN: [[u64; 64]; 64] = build_between();
 
+/// Squares strictly between `a` and `b` on their shared rank, file or diagonal, or 0 if they
+/// do not share one.
+#[inline(always)]
+pub fn between_mask(a: u8, b: u8) -> u64 {
+    BETWEEN[(a & 63) as usize][(b & 63) as usize]
+}

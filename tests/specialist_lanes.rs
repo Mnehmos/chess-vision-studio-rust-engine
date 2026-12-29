@@ -202,6 +202,7 @@ fn lane_transfer_telemetry_records_foreign_hints() {
             depth: 7,
             threads: 4,
             cvs_helpers: 3,
+            nonet_search: false, // lanes belong to the net's search
             ..Default::default()
         },
     );

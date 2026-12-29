@@ -11,6 +11,7 @@ pub mod nnue;
 pub mod pst;
 pub mod residual_hybrid;
 pub mod rung2;
+pub mod terms;
 pub mod weights;
 
 pub use cvs_features::{extract_cvs_features, registry_hash, CvsActiveFeatures, CVS_INPUT_DIM};

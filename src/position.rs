@@ -5,7 +5,6 @@
 //! set/clear_piece; stm/castling/ep deltas applied in make; unmake restores the
 //! recorded prior hash) — the transposition-table key for the search.
 use crate::{castle, Color, Move, MoveFlag, Piece};
-use std::sync::OnceLock;
 
 struct Zobrist {
     piece_sq: [[[u64; 64]; 6]; 2],
@@ -14,43 +13,41 @@ struct Zobrist {
     ep_file: [u64; 8],
 }
 
-static ZOBRIST: OnceLock<Zobrist> = OnceLock::new();
+const fn build_zobrist() -> Zobrist {
+    // splitmix64 from a fixed seed → deterministic keys.
+    const fn next(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut z = Zobrist { piece_sq: [[[0; 64]; 6]; 2], stm_black: 0, castling: [0; 16], ep_file: [0; 8] };
+    let mut i = 0;
+    while i < 2 * 6 * 64 {
+        z.piece_sq[i / 384][i / 64 % 6][i % 64] = next(&mut state);
+        i += 1;
+    }
+    z.stm_black = next(&mut state);
+    i = 0;
+    while i < 16 {
+        z.castling[i] = next(&mut state);
+        i += 1;
+    }
+    i = 0;
+    while i < 8 {
+        z.ep_file[i] = next(&mut state);
+        i += 1;
+    }
+    z
+}
 
+static ZOBRIST: Zobrist = build_zobrist();
+
+#[inline(always)]
 fn zobrist() -> &'static Zobrist {
-    ZOBRIST.get_or_init(|| {
-        // splitmix64 from a fixed seed → deterministic keys.
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next = move || {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        };
-        let mut piece_sq = [[[0u64; 64]; 6]; 2];
-        for c in piece_sq.iter_mut() {
-            for p in c.iter_mut() {
-                for s in p.iter_mut() {
-                    *s = next();
-                }
-            }
-        }
-        let stm_black = next();
-        let mut castling = [0u64; 16];
-        for v in castling.iter_mut() {
-            *v = next();
-        }
-        let mut ep_file = [0u64; 8];
-        for v in ep_file.iter_mut() {
-            *v = next();
-        }
-        Zobrist {
-            piece_sq,
-            stm_black,
-            castling,
-            ep_file,
-        }
-    })
+    &ZOBRIST
 }
 
 #[inline]
@@ -79,6 +76,8 @@ pub struct Position {
     pub occ: [u64; 2],
     /// all occupied squares.
     pub all: u64,
+    /// color * 8 + piece on each square, or `EMPTY`.
+    board: [u8; 64],
     pub stm: Color,
     pub castling: u8,
     pub ep: Option<u8>,
@@ -86,8 +85,13 @@ pub struct Position {
     pub fullmove: u16,
     /// Zobrist hash of (pieces, stm, castling, ep-file).
     pub hash: u64,
+    /// Zobrist keys of the pawns alone, and of each side's other pieces.
+    pub pawn_key: u64,
+    pub piece_key: [u64; 2],
     history: Vec<Undo>,
 }
+
+const EMPTY: u8 = 0xFF;
 
 pub const STARTPOS_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
@@ -101,12 +105,15 @@ impl Position {
             pieces: [[0; 6]; 2],
             occ: [0; 2],
             all: 0,
+            board: [EMPTY; 64],
             stm: Color::White,
             castling: 0,
             ep: None,
             halfmove: 0,
             fullmove: 1,
             hash: 0,
+            pawn_key: 0,
+            piece_key: [0; 2],
             history: Vec::with_capacity(64),
         };
         let parts: Vec<&str> = fen.split_whitespace().collect();
@@ -301,13 +308,25 @@ impl Position {
         self.pieces[color.index()][Piece::King.index()].trailing_zeros() as u8
     }
 
+    #[inline(always)]
+    fn toggle_keys(&mut self, color: Color, piece: Piece, sq: u8) {
+        let key = zobrist().piece_sq[color.index()][piece.index()][(sq & 63) as usize];
+        self.hash ^= key;
+        if piece == Piece::Pawn {
+            self.pawn_key ^= key;
+        } else {
+            self.piece_key[color.index()] ^= key;
+        }
+    }
+
     #[inline]
     fn set_piece(&mut self, color: Color, piece: Piece, sq: u8) {
         let b = 1u64 << sq;
         self.pieces[color.index()][piece.index()] |= b;
         self.occ[color.index()] |= b;
         self.all |= b;
-        self.hash ^= zobrist().piece_sq[color.index()][piece.index()][sq as usize];
+        self.board[(sq & 63) as usize] = (color.index() * 8 + piece.index()) as u8;
+        self.toggle_keys(color, piece, sq);
     }
     #[inline]
     fn clear_piece(&mut self, color: Color, piece: Piece, sq: u8) {
@@ -315,7 +334,8 @@ impl Position {
         self.pieces[color.index()][piece.index()] &= b;
         self.occ[color.index()] &= b;
         self.all &= b;
-        self.hash ^= zobrist().piece_sq[color.index()][piece.index()][sq as usize];
+        self.board[(sq & 63) as usize] = EMPTY;
+        self.toggle_keys(color, piece, sq);
     }
     #[inline]
     fn move_piece(&mut self, color: Color, piece: Piece, from: u8, to: u8) {
@@ -324,25 +344,19 @@ impl Position {
     }
     #[inline]
     fn piece_at_color(&self, color: Color, sq: u8) -> Option<Piece> {
-        let b = 1u64 << sq;
-        Piece::ALL
-            .into_iter()
-            .find(|&p| self.pieces[color.index()][p.index()] & b != 0)
+        self.piece_at(sq).filter(|&(c, _)| c == color).map(|(_, p)| p)
     }
 
     /// The (color, piece) on `sq`, or None if empty.
-    #[inline]
+    #[inline(always)]
     pub fn piece_at(&self, sq: u8) -> Option<(Color, Piece)> {
-        let b = 1u64 << sq;
-        if self.occ[Color::White.index()] & b != 0 {
-            self.piece_at_color(Color::White, sq)
-                .map(|p| (Color::White, p))
-        } else if self.occ[Color::Black.index()] & b != 0 {
-            self.piece_at_color(Color::Black, sq)
-                .map(|p| (Color::Black, p))
-        } else {
-            None
+        let v = self.board[(sq & 63) as usize];
+        // The occupancy decides: the facts code lifts pieces off `pieces`/`occ`/`all` directly.
+        if self.all & (1u64 << (sq & 63)) == 0 {
+            return None;
         }
+        let color = if v < 8 { Color::White } else { Color::Black };
+        Some((color, Piece::ALL[(v & 7) as usize]))
     }
     #[inline]
     fn clear_castle_for_square(&mut self, sq: u8) {

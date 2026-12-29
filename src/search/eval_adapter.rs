@@ -74,35 +74,7 @@ impl Searcher {
         if !self.opts.king_activity {
             return v;
         }
-        // Simplified = no queens-and-rooks armies left: total non-pawn,
-        // non-king material under ~rook+minor per side on average.
-        let mut nonpawn = 0i32;
-        for c in 0..2 {
-            for p in 1..5 {
-                // N,B,R,Q
-                nonpawn += pos.pieces[c][p].count_ones() as i32 * SEE_VALUE[p];
-            }
-        }
-        if nonpawn > 1700 || v.abs() < 150 || v.abs() >= MATE_THRESHOLD {
-            return v;
-        }
-        // From stm POV: the side that is AHEAD gets the activity term.
-        let (winner, sign) = if v > 0 {
-            (pos.stm, 1)
-        } else {
-            (pos.stm.flip(), -1)
-        };
-        let wk = pos.king_sq(winner) as i32;
-        let lk = pos.king_sq(winner.flip()) as i32;
-        let (wf, wr, lf, lr) = (wk % 8, wk / 8, lk % 8, lk / 8);
-        let cheb = ((wf - lf).abs()).max((wr - lr).abs());
-        // Centralization metric: (2f−7)+(2r−7) is 2 (center) .. 14 (corner).
-        let lcentral = (2 * lf - 7).abs() + (2 * lr - 7).abs();
-        // v2 mop-up (v1 NEUTRAL at 100g — still drew from +11.6): the dominant
-        // term drives the LOSING king to the edge — the thing that separates
-        // progress moves in won-but-shuffling endings — plus king proximity.
-        let bonus = 8 * (lcentral - 2) + 6 * (6 - cheb);
-        v + sign * bonus
+        king_drive(pos, v)
     }
 
     pub(super) fn static_eval(&self, pos: &mut Position) -> i32 {
@@ -171,4 +143,38 @@ impl Searcher {
             ),
         )
     }
+}
+
+/// The bonus behind `king_activity`: when one side is clearly ahead in a simplified
+/// position, drive the losing king to the edge and bring the winning king closer.
+pub(super) fn king_drive(pos: &Position, v: i32) -> i32 {
+    // Simplified = no queens-and-rooks armies left: total non-pawn,
+    // non-king material under ~rook+minor per side on average.
+    let mut nonpawn = 0i32;
+    for c in 0..2 {
+        for p in 1..5 {
+            // N,B,R,Q
+            nonpawn += pos.pieces[c][p].count_ones() as i32 * SEE_VALUE[p];
+        }
+    }
+    if nonpawn > 1700 || v.abs() < 150 || v.abs() >= MATE_THRESHOLD {
+        return v;
+    }
+    // From stm POV: the side that is AHEAD gets the activity term.
+    let (winner, sign) = if v > 0 {
+        (pos.stm, 1)
+    } else {
+        (pos.stm.flip(), -1)
+    };
+    let wk = pos.king_sq(winner) as i32;
+    let lk = pos.king_sq(winner.flip()) as i32;
+    let (wf, wr, lf, lr) = (wk % 8, wk / 8, lk % 8, lk / 8);
+    let cheb = ((wf - lf).abs()).max((wr - lr).abs());
+    // Centralization metric: (2f−7)+(2r−7) is 2 (center) .. 14 (corner).
+    let lcentral = (2 * lf - 7).abs() + (2 * lr - 7).abs();
+    // v2 mop-up (v1 NEUTRAL at 100g — still drew from +11.6): the dominant
+    // term drives the LOSING king to the edge — the thing that separates
+    // progress moves in won-but-shuffling endings — plus king proximity.
+    let bonus = 8 * (lcentral - 2) + 6 * (6 - cheb);
+    v + sign * bonus
 }
