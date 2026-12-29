@@ -147,7 +147,7 @@ impl Searcher {
 
 /// The bonus behind `king_activity`: when one side is clearly ahead in a simplified
 /// position, drive the losing king to the edge and bring the winning king closer.
-pub(super) fn king_drive(pos: &Position, v: i32) -> i32 {
+fn king_drive(pos: &Position, v: i32) -> i32 {
     // Simplified = no queens-and-rooks armies left: total non-pawn,
     // non-king material under ~rook+minor per side on average.
     let mut nonpawn = 0i32;

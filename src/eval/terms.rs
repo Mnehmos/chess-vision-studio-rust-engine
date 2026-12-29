@@ -192,7 +192,6 @@ fn trace_pawns(pos: &Position, out: &mut impl Sink) -> [u64; 2] {
         let (own_mirror, enemy_mirror) = (mirror(kings[c]), mirror(kings[o]));
         let k = kings[c];
         out.add(OWN_PST + 5 * 64 + (k ^ flip ^ own_mirror), sign);
-        out.add(MATERIAL, sign * pawns[c].count_ones() as i32);
 
         let mut files = 0u8;
         for sq in squares(pawns[c]) {
@@ -291,6 +290,27 @@ fn flank(file: usize) -> u64 {
     }
 }
 
+/// Terms that depend only on how many pieces of each kind there are.
+fn trace_material(pos: &Position, out: &mut impl Sink) {
+    let n = |c: usize, t: usize| pos.pieces[c][t].count_ones() as i32;
+    for c in 0..2 {
+        let (o, sign) = (c ^ 1, 1 - 2 * c as i32);
+        let (mut pair, mut versus) = (PAIRS, VERSUS);
+        for i in 0..5 {
+            out.add(MATERIAL + i, sign * n(c, i));
+            for j in 0..=i {
+                let x = if i == j { n(c, i) * (n(c, i) - 1) / 2 } else { n(c, i) * n(c, j) };
+                out.add(pair, sign * x);
+                pair += 1;
+            }
+            for j in 0..i {
+                out.add(versus, sign * n(c, i) * n(o, j));
+                versus += 1;
+            }
+        }
+    }
+}
+
 /// Terms that need the pieces.
 fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
     let p = &pos.pieces;
@@ -322,7 +342,6 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
         let outposts = holes & !ranks_up_to(c, 2) & ranks_up_to(c, 5);
 
         for t in 1..5 {
-            out.add(MATERIAL + t, sign * p[c][t].count_ones() as i32);
             for sq in squares(p[c][t]) {
                 let (s, bit) = (sq as u8, 1u64 << sq);
                 // Sliders look through their own partners.
@@ -390,27 +409,6 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
         }
         if p[c][2] & LIGHT != 0 && p[c][2] & !LIGHT != 0 {
             out.add(BISHOP_PAIR + pawns[c].count_ones() as usize, sign);
-        }
-        let n = |c: usize, t: usize| p[c][t].count_ones() as i32;
-        let mut at = 0;
-        for i in 0..5 {
-            for j in 0..=i {
-                let x = if i == j { n(c, i) * (n(c, i) - 1) / 2 } else { n(c, i) * n(c, j) };
-                if x != 0 {
-                    out.add(PAIRS + at, sign * x);
-                }
-                at += 1;
-            }
-        }
-        at = 0;
-        for i in 1..5 {
-            for j in 0..i {
-                let x = n(c, i) * n(o, j);
-                if x != 0 {
-                    out.add(VERSUS + at, sign * x);
-                }
-                at += 1;
-            }
         }
     }
 
@@ -539,6 +537,7 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
 
 /// Every term of the position.
 pub fn trace(pos: &Position, out: &mut impl Sink) {
+    trace_material(pos, out);
     let passed = trace_pawns(pos, out);
     trace_pieces(pos, passed, out);
 }
@@ -583,15 +582,21 @@ struct Remembered {
 }
 
 const PAWN_CACHE: usize = 1 << 14;
+const MATERIAL_CACHE: usize = 1 << 12;
 
-/// Scores positions, remembering the pawn terms of recent ones.
+/// Scores positions, remembering the pawn and material terms of recent ones.
 pub struct Evaluator {
     pawns: Vec<Remembered>,
+    /// (piece counts, sum)
+    material: Vec<(u64, i64)>,
 }
 
 impl Default for Evaluator {
     fn default() -> Self {
-        Evaluator { pawns: vec![Remembered::default(); PAWN_CACHE] }
+        Evaluator {
+            pawns: vec![Remembered::default(); PAWN_CACHE],
+            material: vec![(0, 0); MATERIAL_CACHE],
+        }
     }
 }
 
@@ -606,7 +611,17 @@ impl Evaluator {
             let passed = trace_pawns(pos, &mut sum);
             *slot = Remembered { key, sum: sum.0, passed };
         }
-        let mut sum = Sum(slot.sum);
+        // Four bits a count; the marker bit keeps bare kings apart from an empty slot.
+        let counts = pos.pieces.iter().flat_map(|side| &side[..5]);
+        let counts = counts.fold(1u64, |a, bb| a << 4 | bb.count_ones() as u64);
+        let at = counts.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52;
+        let known = &mut self.material[at as usize & (MATERIAL_CACHE - 1)];
+        if known.0 != counts {
+            let mut sum = Sum(0);
+            trace_material(pos, &mut sum);
+            *known = (counts, sum.0);
+        }
+        let mut sum = Sum(slot.sum + known.1);
         trace_pieces(pos, slot.passed, &mut sum);
         let mg = sum.0 as i32;
         let eg = ((sum.0 - mg as i64) >> 32) as i32;

@@ -441,7 +441,7 @@ impl NoNet {
         let l = &self.logs;
         let x = l[depth.min(63) as usize] * l[count.min(63) as usize] / 1024;
         if quiet {
-            800 + x * 1024 / 2200
+            1000 + x * 1024 / 2200
         } else {
             200 + x * 1024 / 3300
         }
@@ -468,7 +468,7 @@ impl NoNet {
     fn evaluate(&mut self, pos: &Position) -> i32 {
         let white = self.evaluator.white(pos);
         let v = if pos.stm == Color::White { white } else { -white };
-        super::eval_adapter::king_drive(pos, v).clamp(-EVAL_LIMIT, EVAL_LIMIT)
+        v.clamp(-EVAL_LIMIT, EVAL_LIMIT)
     }
 
     fn correction_slots(&self, pos: &Position, ply: usize) -> [usize; 4] {
@@ -488,7 +488,7 @@ impl NoNet {
     fn correction(&self, pos: &Position, ply: usize) -> i32 {
         let [a, b, c, d] = self.correction_slots(pos, ply);
         let t = &self.tables.correction;
-        (t[a] as i32 * 2 + t[b] as i32 + t[c] as i32 + t[d] as i32) / 512
+        (t[a] as i32 * 2 + t[b] as i32 + t[c] as i32 + t[d] as i32) / 350
     }
 
     fn learn_correction(&mut self, pos: &Position, ply: usize, depth: i32, error: i32) {
@@ -621,6 +621,7 @@ impl NoNet {
         let killer = self.frames[cx.ply + BEFORE].killer;
         let ksq = pos.king_sq(pos.stm.flip());
         let (diag, line) = (bishop_attacks(ksq, pos.all), rook_attacks(ksq, pos.all));
+        let prior = super::quiet_prior::PriorCtx::new(pos);
         let checks = [pawn_attacks(pos.stm.flip(), ksq), knight_attacks(ksq), diag, line, diag | line, 0];
         for i in 0..p.list.len() {
             let mv = p.list.get(i);
@@ -633,6 +634,7 @@ impl NoNet {
             if checks[piece] & to != 0 && see_ge(pos, mv, -75) {
                 s += 8000;
             }
+            s += prior.score(pos, Piece::ALL[piece], mv);
             // Save a piece that a cheaper one attacks, and do not walk into such an attack.
             const RISK: [i32; 6] = [0, 7000, 7000, 11_000, 16_000, 0];
             if cx.lesser[piece] & from != 0 {
@@ -856,7 +858,7 @@ impl NoNet {
             }
             // So far above beta that the opponent has no way back.
             if depth <= 9
-                && guess - 75 * (depth - improving as i32) - correction.abs() / 2 >= beta
+                && guess - 60 * (depth - improving as i32) - correction.abs() / 2 >= beta
                 && guess < TB_WIN - 1000
                 && beta > -MATE_BOUND
                 && (table_move.is_none() || table_noisy)
@@ -987,7 +989,7 @@ impl NoNet {
                         };
                         from & 1 << mv.to != 0
                     };
-                    if !in_check && !near && d <= 8 && eval + 90 + 85 * d <= alpha {
+                    if !in_check && !near && d <= 8 && eval + 70 + 70 * d <= alpha {
                         picker.skip_quiets = true;
                         continue;
                     }
@@ -1053,7 +1055,7 @@ impl NoNet {
                 r -= 900 * gives_check as i32;
                 r -= 800 * in_check as i32;
                 r -= correction.abs() * 8;
-                r -= history * 1024 / if quiet { 11_000 } else { 9000 };
+                r -= history * 1024 / if quiet { 8000 } else { 9000 };
                 let reduced = (full - r.div_euclid(1024)).clamp(1, full.max(1) + PV as i32);
                 self.at(ply).reduction = full - reduced;
                 self.tel.lmr_reductions += 1;
