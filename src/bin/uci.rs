@@ -327,7 +327,17 @@ fn main() {
                 // is the iteration-boundary target; hard caps runaway thinks
                 // and is enforced by the existing mid-search deadline.
                 let smart = args.iter().any(|a| a == "--smarttime") && movetime.is_none();
-                let (soft, hard) = if smart {
+                // The no-net search always gets the split, and plans on fewer moves to go,
+                // because it stops early when its choice is settled.
+                let split = nnue.is_none()
+                    && my_time.is_some()
+                    && movetime.is_none()
+                    && !args.iter().any(|a| a == "--no-smarttime");
+                let (soft, hard) = if split {
+                    let t = my_time.unwrap_or(1_000).saturating_sub(15).max(1);
+                    let soft = (t / 22 + my_inc * 3 / 4).min(t / 3).max(1);
+                    (Some(soft), Some((soft * 5).min(t * 2 / 5).max(1)))
+                } else if smart {
                     let t = my_time.unwrap_or(1_000);
                     let soft = (t / 25 + my_inc * 3 / 4).clamp(30, 8_000);
                     let hard = (soft * 4).min(t / 6).max(soft).min(12_000);

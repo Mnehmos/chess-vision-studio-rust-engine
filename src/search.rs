@@ -326,10 +326,21 @@ impl Searcher {
         // shared-TT Lazy SMP is non-deterministic and its node accounting is cross-thread,
         // so any max_nodes request is forced down the single-thread path (INV-2) even if
         // threads > 1 was requested.
-        if opts.threads > 1 && opts.max_nodes.is_none() {
+        if opts.threads > 1 && opts.max_nodes.is_none() && !self.uses_nonet(&opts) {
             return self.search_smp(pos, opts);
         }
         self.search_single(pos, opts)
+    }
+
+    /// Does the no-net search handle this request?
+    fn uses_nonet(&self, opts: &SearchOptions) -> bool {
+        self.nnue.is_none()
+            && self.helper_nnue.is_none()
+            && self.rung2.is_none()
+            && opts.lane == Lane::Fast
+            && opts.nonet_search
+            && opts.use_tt
+            && !opts.root_diagnostics
     }
 
     fn search_single(&mut self, pos: &mut Position, opts: SearchOptions) -> SearchResult {
@@ -442,13 +453,7 @@ impl Searcher {
             }
         }
 
-        if self.nnue.is_none()
-            && self.helper_nnue.is_none()
-            && self.rung2.is_none()
-            && opts.nonet_search
-            && opts.use_tt
-            && !opts.root_diagnostics
-        {
+        if self.uses_nonet(&opts) {
             let nonet = self.nonet.get_or_insert_with(|| Box::new(nonet::NoNet::new()));
             let tb = if opts.syzygy { self.tb.clone() } else { None };
             nonet.set_limits(self.root_scope, tb, self.stop.clone());

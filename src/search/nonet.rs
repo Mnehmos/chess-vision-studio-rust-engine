@@ -354,6 +354,8 @@ pub(super) struct NoNet {
     stop: Option<Arc<AtomicBool>>,
     aborted: Option<SearchTermination>,
     null_floor: usize,
+    /// Extra threads' searches, which share the transposition table and nothing else.
+    helpers: Vec<NoNet>,
 }
 
 #[inline(always)]
@@ -388,12 +390,16 @@ fn bits(mut bb: u64) -> impl Iterator<Item = u8> {
 
 impl NoNet {
     pub(super) fn new() -> NoNet {
+        NoNet::with_table(64)
+    }
+
+    fn with_table(megabytes: usize) -> NoNet {
         let mut logs = [0; 64];
         for (i, l) in logs.iter_mut().enumerate().skip(1) {
             *l = ((i as f64).ln() * 1024.0) as i32;
         }
         NoNet {
-            table: Arc::new(Table::new(64)),
+            table: Arc::new(Table::new(megabytes)),
             generation: 0,
             tables: Box::new(Tables::new()),
             logs,
@@ -409,6 +415,7 @@ impl NoNet {
             stop: None,
             aborted: None,
             null_floor: 0,
+            helpers: Vec::new(),
         }
     }
 
@@ -1306,7 +1313,42 @@ impl NoNet {
 
     // ── iterative deepening ──────────────────────────────────────────────────
 
+    /// Search with `opts.threads` threads. This thread's result is the answer; the helpers
+    /// contribute through the shared table and stop when it is done.
     pub(super) fn search(&mut self, pos: &mut Position, opts: SearchOptions) -> SearchResult {
+        // A node budget promises repeatable results, which only one thread can give.
+        if opts.threads <= 1 || opts.max_nodes.is_some() {
+            return self.search_alone(pos, opts);
+        }
+        let mut helpers = std::mem::take(&mut self.helpers);
+        while helpers.len() < opts.threads - 1 {
+            helpers.push(NoNet { table: Arc::clone(&self.table), ..NoNet::with_table(1) });
+        }
+        helpers.truncate(opts.threads - 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let free = SearchOptions { max_time_ms: None, soft_time_ms: None, ..opts };
+        let result = std::thread::scope(|scope| {
+            let handles: Vec<_> = helpers
+                .iter_mut()
+                .map(|h| {
+                    h.set_limits(self.root_scope, self.tb.clone(), Some(Arc::clone(&stop)));
+                    h.generation = self.generation;
+                    let mut pos = pos.clone();
+                    scope.spawn(move || h.search_alone(&mut pos, free).telemetry.nodes)
+                })
+                .collect();
+            let mut result = self.search_alone(pos, opts);
+            stop.store(true, Relaxed);
+            for h in handles {
+                result.telemetry.nodes += h.join().unwrap_or(0);
+            }
+            result
+        });
+        self.helpers = helpers;
+        result
+    }
+
+    fn search_alone(&mut self, pos: &mut Position, opts: SearchOptions) -> SearchResult {
         let started = Instant::now();
         self.deadline = opts.max_time_ms.map(|ms| started + std::time::Duration::from_millis(ms));
         self.max_nodes = opts.max_nodes.unwrap_or(u64::MAX);
