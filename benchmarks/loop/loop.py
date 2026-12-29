@@ -410,7 +410,11 @@ def cmd_round(args) -> None:
         state["best_commit"] = commit
         state["kept"] += 1
         for name in ("uci", "selfplay"):
-            shutil.copy2(run.binary("cand", name), run.binary("best", name))
+            # An engine of the last match may still be exiting, and a running program cannot be
+            # overwritten, so replace the file instead.
+            new = run.binary("best", name).with_suffix(".new")
+            shutil.copy2(run.binary("cand", name), new)
+            new.replace(run.binary("best", name))
     else:
         # Only ever this runner's own work folder; the change stays in patches/.
         sh(["git", "reset", "--hard", parent], cwd=run.work)
