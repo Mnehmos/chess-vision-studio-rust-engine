@@ -189,7 +189,10 @@ fn r33_d4_forensic_avoids_the_quiet_refuted_bf7() {
 fn r35_tt_preserves_move_and_score() {
     // The TT is a cache, not a behavior change: same best move + score on a battery.
     // Checked on the net's search, whose table is a pure cache.
-    let opts = |d, q, t| SearchOptions { nonet_search: false, ..opts(d, q, t) };
+    let opts = |d, q, t| SearchOptions {
+        nonet_search: false,
+        ..opts(d, q, t)
+    };
     let battery = [
         (
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -328,12 +331,26 @@ fn null_move_fires_and_prunes_when_clearly_better() {
     // Kiwipete minus Black's queen: White is winning everywhere, so "pass and
     // still fail high" triggers constantly — the null heuristic's home turf.
     let mut p = pos("r3k2r/p1pp1pb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
-    let mut s = Searcher::new(ValueWeights::default(), None);
-    let r = s.search(&mut p, opts(5, true, true));
-    assert!(
-        r.telemetry.null_cutoffs > 0,
-        "null-move should prune when ahead"
-    );
+    // The no-net search prunes shallow nodes this far ahead on their static score before it
+    // tries a null move, so it needs more depth to reach one.
+    for (nonet_search, depth) in [(false, 5), (true, 10)] {
+        let mut s = Searcher::new(ValueWeights::default(), None);
+        let r = s.search(
+            &mut p,
+            SearchOptions {
+                nonet_search,
+                ..opts(depth, true, true)
+            },
+        );
+        println!(
+            "{nonet_search} {depth}: {} null cutoffs",
+            r.telemetry.null_cutoffs
+        );
+        assert!(
+            r.telemetry.null_cutoffs > 0,
+            "null-move should prune when ahead (no-net search: {nonet_search})"
+        );
+    }
 }
 
 #[test]

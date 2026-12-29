@@ -12,7 +12,7 @@ previous best version, with 95% ranges. "Equal nodes" is 40,000 nodes a move; "e
 | 4 | Refit the evaluation with 14,000 games by the round 2 and 3 engines | +55 ± 25 | +43 ± 24 | kept |
 | 5 | Refit the ordering table and double its weight | -8 ± 30 (screen) | not played | discarded |
 
-The evaluation weights are the exact solution of a ridge regression (`fit/evaluation.py`), and
+The evaluation weights are the exact solution of a ridge regression (`fit/evaluation.py` at commit 698f341), and
 the ordering table comes from a counting update (`fit/ordering.py`). Neither uses a neural
 net, gradient descent or Stockfish.
 

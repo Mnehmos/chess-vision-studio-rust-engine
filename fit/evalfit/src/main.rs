@@ -1,6 +1,6 @@
 //! Solves for the evaluation weights in src/eval/terms.bin from self-play records.
 //!
-//!   evalfit OUT.bin [--mix 0.4] [--spread 25] [--shrink 4] RECORDS.jsonl[.gz unpacked]...
+//!   evalfit OUT.bin [--mix 0.4] [--spread 25] [--shrink 4] RECORDS.jsonl...
 //!
 //! Model: the chance of winning is a logistic curve of the evaluation. The target for each
 //! quiet position mixes the chance the search score implies with the game's result. The
