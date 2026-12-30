@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "experimentId": "loop-kaizen-2/round-0001",
+  "baselineId": "loop-kaizen-2/33b9b931d62b",
+  "candidateId": "loop-kaizen-2/ba6a0106785a",
+  "elo0": 0.0,
+  "elo1": 10.0,
+  "alpha": 0.05,
+  "beta": 0.05,
+  "games": 4000,
+  "wins": 1260,
+  "losses": 1182,
+  "draws": 1558,
+  "llr": 1.1672,
+  "lowerBound": -2.9444,
+  "upperBound": 2.9444,
+  "boundary": "none",
+  "decision": "hold_for_more_data",
+  "pgnSha256": null,
+  "provenance": {
+    "engineSha": "2c102e597d331dc1cd23e0c9e030d79934b0d087e87f996c82029cdc32cba31f",
+    "netSha": "none",
+    "candArgs": [],
+    "baseArgs": [],
+    "tc": "nodes:20000",
+    "nodes": 20000,
+    "threads": 1,
+    "openingsSha": "6dface4a90422974203fe96889ff874d2cbbc039467b1ce79dee8ce17668077a"
+  }
+}
