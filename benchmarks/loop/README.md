@@ -36,6 +36,7 @@ processor thread, minus one. Use fewer if the equal-time test shows time forfeit
 | Safety checks | Allowed files only, build, rules-of-chess tests, repeatable search | Fix it and try again; no round is used |
 | Quick screen | 400 games at 40,000 nodes a move | Discarded under 50% |
 | Match test | Up to 4,000 games, sequential test of 0 against +10 Elo | Discarded unless it crosses the upper bound |
+| Yardstick, if set | 1,200 games against full-strength Stockfish on 3,000 nodes a move | Discarded if it scores over 10 Elo below the best version |
 | Equal-time test | Up to 4,000 games at 3+0.06, sequential test of -10 against 0 Elo | Discarded on the lower bound, or under 50% at the cap |
 
 A kept change is committed on the branch `loop/<run>` and becomes the version to beat. A
@@ -44,6 +45,13 @@ kept change, the best version replays 1,000 games against the start.
 
 The safety checks run only tests about the rules of chess. Tests that pin today's
 evaluation or search choices can fail on a kept change, so update them before merging one.
+
+## An outside yardstick
+
+Games against the previous version overstate progress, because both sides share the same blind
+spots. `init --set 'yardstick="path/to/stockfish"'` adds the yardstick step, and the final test
+then also plays the best and the starting version against it. It is used only to measure:
+never fit or tune anything on its games.
 
 ## Measuring the gain
 

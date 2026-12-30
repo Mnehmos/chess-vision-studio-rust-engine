@@ -56,11 +56,15 @@ class EngineFault(Exception):
 
 
 class Engine:
-    """`cmd` is the argv; entries of the form "option:Name=Value" become UCI options."""
+    """`cmd` is the argv; entries of the form "option:Name=Value" become UCI options, and
+    "nodes:N" gives this engine its own node budget whenever the match uses one."""
 
     def __init__(self, cmd: list[str]):
         options = [c.removeprefix("option:") for c in cmd if c.startswith("option:")]
         cmd = [c for c in cmd if not c.startswith("option:")]
+        own = [int(c.removeprefix("nodes:")) for c in cmd if c.startswith("nodes:")]
+        self.own_nodes = own[0] if own else None
+        cmd = [c for c in cmd if not c.startswith("nodes:")]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self.send("uci")
@@ -94,6 +98,8 @@ class Engine:
         self.wait_for("readyok")
 
     def best_move(self, position: str, go: str) -> str:
+        if self.own_nodes and go.startswith("go nodes "):
+            go = f"go nodes {self.own_nodes}"
         self.send(position)
         self.send(go)
         parts = self.wait_for("bestmove").split()
