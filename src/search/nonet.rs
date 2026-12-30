@@ -154,6 +154,10 @@ impl Table {
             let age = generation.wrapping_sub((data >> 59) as u8) & 31;
             let depth = (data >> 48) as u8 as i32;
             if slots[i * 2].load(Relaxed) ^ data == key {
+                // Another thread got here first and knows more than a bare evaluation.
+                if new.bound == Bound::None {
+                    return;
+                }
                 if new.bound != Bound::Exact && age == 0 && new.depth + 4 < depth {
                     return;
                 }
@@ -226,7 +230,7 @@ impl Tables {
             capture: table(2 * 6 * 64 * 6),
             follow: table(768 * 384),
             pawn: table(PAWN_SLOTS * 768),
-            correction: table(2 * 4 * CORRECTION_SLOTS),
+            correction: table(2 * 5 * CORRECTION_SLOTS),
         }
     }
 }
@@ -474,27 +478,34 @@ impl NoNet {
     fn evaluate(&mut self, pos: &Position) -> i32 {
         let white = self.evaluator.white(pos);
         let v = if pos.stm == Color::White { white } else { -white };
+        // Advantages count for more while there is material left to win with.
+        let men = |t: usize| (pos.pieces[0][t] | pos.pieces[1][t]).count_ones() as i32;
+        let material = men(0) + 3 * (men(1) + men(2)) + 5 * men(3) + 9 * men(4);
+        let v = v * (1024 + 4 * (material - 45)) / 1024;
         v.clamp(-EVAL_LIMIT, EVAL_LIMIT)
     }
 
-    fn correction_slots(&self, pos: &Position, ply: usize) -> [usize; 4] {
-        let side = pos.stm.index() * 4 * CORRECTION_SLOTS;
+    fn correction_slots(&self, pos: &Position, ply: usize) -> [usize; 5] {
+        let side = pos.stm.index() * 5 * CORRECTION_SLOTS;
         let slot = |k: u64| (k >> 40) as usize & (CORRECTION_SLOTS - 1);
         let previous = self.frames[ply + BEFORE - 1].follow;
         let last = if previous == usize::MAX { 0 } else { previous + 1 };
+        let own = self.frames[ply + BEFORE - 2].follow;
+        let pair = if previous == usize::MAX || own == usize::MAX { 0 } else { own * 769 + previous };
         [
             side + slot(pos.pawn_key),
             side + CORRECTION_SLOTS + slot(pos.piece_key[0]),
             side + 2 * CORRECTION_SLOTS + slot(pos.piece_key[1]),
             side + 3 * CORRECTION_SLOTS + last,
+            side + 4 * CORRECTION_SLOTS + slot((pair as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
         ]
     }
 
     /// How far searches from similar positions have ended from their static evaluation.
     fn correction(&self, pos: &Position, ply: usize) -> i32 {
-        let [a, b, c, d] = self.correction_slots(pos, ply);
+        let [a, b, c, d, e] = self.correction_slots(pos, ply);
         let t = &self.tables.correction;
-        (t[a] as i32 * 2 + t[b] as i32 + t[c] as i32 + t[d] as i32) / 350
+        (t[a] as i32 * 2 + t[b] as i32 + t[c] as i32 + t[d] as i32 + t[e] as i32) / 350
     }
 
     fn learn_correction(&mut self, pos: &Position, ply: usize, depth: i32, error: i32) {
@@ -826,6 +837,17 @@ impl NoNet {
             let eval = (raw + correction).clamp(-EVAL_LIMIT, EVAL_LIMIT);
             self.at(ply).eval = eval;
             guess = eval;
+            if hit.is_none() && excluded.is_none() {
+                // Keep the evaluation, in case the search comes back here.
+                self.table.store(key, self.generation, ply, Hit {
+                    mv: None,
+                    score: 0,
+                    eval: raw,
+                    depth: 0,
+                    bound: Bound::None,
+                    pv: on_pv,
+                });
+            }
             if let Some(h) = hit {
                 let usable = match h.bound {
                     Bound::Exact => true,
@@ -852,7 +874,7 @@ impl NoNet {
             // How much better the last move made things for the side that played it.
             let swing = -(before.eval + eval);
             if let Some(slot) = before.quiet_slot {
-                learn(&mut self.tables.quiet[slot], (swing * 7).clamp(-1200, 1200) + 50);
+                learn(&mut self.tables.quiet[slot], (swing * 5).clamp(-1200, 1200) + 50);
             }
             // The reduction was decided before the move was seen. Correct it.
             if before.reduction >= 2 && swing >= -20 {
@@ -878,7 +900,7 @@ impl NoNet {
             }
             // So far above beta that the opponent has no way back.
             if depth <= 9
-                && guess - 60 * (depth - improving as i32) - correction.abs() / 2 >= beta
+                && guess - 50 * (depth - improving as i32) - correction.abs() / 2 >= beta
                 && guess < TB_WIN - 1000
                 && beta > -MATE_BOUND
                 && (table_move.is_none() || table_noisy)
@@ -1005,7 +1027,7 @@ impl NoNet {
             if !root && best > -MATE_BOUND && us_pieces {
                 let d = (depth - 1 - (r - history * 1024 / 12_000) / 1024).max(0);
                 if quiet {
-                    if count >= (4 + depth * depth) / (2 - improving as i32) {
+                    if count >= (6 + depth * depth) / (2 - improving as i32) {
                         picker.skip_quiets = true;
                     }
                     let near = {
@@ -1052,7 +1074,7 @@ impl NoNet {
                 {
                     let bar = h.score - depth * 3 / 2 - 8 * (on_pv && !PV) as i32;
                     self.at(ply).excluded = Some(mv);
-                    let score = self.node::<false>(pos, (depth - 1) / 2, bar - 1, bar, ply, cut);
+                    let score = self.node::<false>(pos, (depth - 1) * 3 / 8, bar - 1, bar, ply, cut);
                     self.at(ply).excluded = None;
                     if self.aborted.is_some() {
                         return 0;
