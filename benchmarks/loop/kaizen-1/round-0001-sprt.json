@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "experimentId": "loop-kaizen-1/round-0001",
+  "baselineId": "loop-kaizen-1/3027ec042f38",
+  "candidateId": "loop-kaizen-1/a46885e91a3b",
+  "elo0": 0.0,
+  "elo1": 10.0,
+  "alpha": 0.05,
+  "beta": 0.05,
+  "games": 1068,
+  "wins": 390,
+  "losses": 301,
+  "draws": 377,
+  "llr": 2.9502,
+  "lowerBound": -2.9444,
+  "upperBound": 2.9444,
+  "boundary": "upper",
+  "decision": "promote",
+  "pgnSha256": null,
+  "provenance": {
+    "engineSha": "f27f4b7182a01d04482c773f14d0f15275c958e73b80bb5e69d267d2c98e10c0",
+    "netSha": "none",
+    "candArgs": [],
+    "baseArgs": [],
+    "tc": "nodes:20000",
+    "nodes": 20000,
+    "threads": 1,
+    "openingsSha": "3e60e8505005b2cd7300e10122aa99b1bc63f9ffeb0293f2b51d90a80bdccd74"
+  }
+}

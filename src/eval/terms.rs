@@ -82,6 +82,19 @@ layout! {
     PAIRS: 15,
     VERSUS: 10,
     TEMPO: 1,
+    // Pawn pairs, by the first pawn's mirrored square
+    PAWN_BESIDE: 64 * 5,   // own pawn one file towards h: rank difference -2 to 2
+    PAWN_FACING: 64 * 6,   // enemy pawn 1 to 3 ranks ahead: same file, next file
+    CONNECTED_PASSED: 8,   // rank
+    ATTACKERS: 16,         // which piece types reach the king's zone
+    THREAT_QUEEN: 2 * 5,
+    ON_MOVE_HANGING: 5,    // the attacker is to move
+    ON_MOVE_PAWN: 5,
+    ON_MOVE_CHECK: 1,
+    PINNED: 4,             // to its king, by piece
+    // Corrections to the piece-square boards by the zone of the king they are mirrored by
+    OWN_ZONE: 4 * 5 * 64,
+    ENEMY_ZONE: 4 * 5 * 64,
 }
 
 /// Corners of the lines through the king-danger units.
@@ -98,6 +111,18 @@ static WEIGHTS: [i64; TERMS] = {
         let mg = i16::from_le_bytes([RAW[i * 4], RAW[i * 4 + 1]]) as i64;
         let eg = i16::from_le_bytes([RAW[i * 4 + 2], RAW[i * 4 + 3]]) as i64;
         out[i] = (eg << 32) + mg;
+        i += 1;
+    }
+    out
+};
+
+/// The two zone tables with the plain boards already added.
+static BOARDS: [i64; 2 * 4 * 320] = {
+    let mut out = [0; 2 * 4 * 320];
+    let mut i = 0;
+    while i < 4 * 320 {
+        out[i] = WEIGHTS[OWN_ZONE + i] + WEIGHTS[OWN_PST + i % 320];
+        out[4 * 320 + i] = WEIGHTS[ENEMY_ZONE + i] + WEIGHTS[ENEMY_PST + i % 320];
         i += 1;
     }
     out
@@ -178,6 +203,13 @@ fn squares(mut bb: u64) -> impl Iterator<Item = usize> {
 /// Receives (term, count), counts being positive for White.
 pub trait Sink {
     fn add(&mut self, term: usize, count: i32);
+
+    /// A piece-square term and its correction for the king's zone.
+    #[inline(always)]
+    fn add_pair(&mut self, term: usize, zoned: usize, count: i32) {
+        self.add(term, count);
+        self.add(zoned, count);
+    }
 }
 
 /// Terms that depend only on the pawns and the two kings.
@@ -186,6 +218,7 @@ fn trace_pawns(pos: &Position, out: &mut impl Sink) -> [u64; 2] {
     let pawns = [pos.pieces[0][0], pos.pieces[1][0]];
     let reach = [pawn_reach(0, pawns[0]), pawn_reach(1, pawns[1])];
     let kings = [pos.king_sq(Color::White) as usize, pos.king_sq(Color::Black) as usize];
+    let zones = [king_zone(kings[0]), king_zone(kings[1] ^ 56)];
     let mut passed = [0; 2];
     for c in 0..2 {
         let (o, sign, flip) = (c ^ 1, 1 - 2 * c as i32, 56 * c);
@@ -198,8 +231,33 @@ fn trace_pawns(pos: &Position, out: &mut impl Sink) -> [u64; 2] {
             let bit = 1u64 << sq;
             let (r, f) = ((sq ^ flip) / 8, sq % 8);
             files |= 1 << f;
-            out.add(OWN_PST + (sq ^ flip ^ own_mirror), sign);
-            out.add(ENEMY_PST + (sq ^ flip ^ enemy_mirror), sign);
+            let (near, far) = ((sq ^ flip ^ own_mirror), (sq ^ flip ^ enemy_mirror));
+            out.add_pair(OWN_PST + near, OWN_ZONE + zones[c] * 320 + near, sign);
+            out.add_pair(ENEMY_PST + far, ENEMY_ZONE + zones[o] * 320 + far, sign);
+            let seen = sq ^ flip ^ own_mirror;
+            let (sf, sr) = ((seen % 8) as i32, (seen / 8) as i32);
+            if sf < 7 {
+                for d in -2..=2i32 {
+                    let rank = sr + d;
+                    if (1..7).contains(&rank) {
+                        let other = (rank * 8 + sf + 1) as usize ^ flip ^ own_mirror;
+                        if pawns[c] >> other & 1 != 0 {
+                            out.add(PAWN_BESIDE + seen * 5 + (d + 2) as usize, sign);
+                        }
+                    }
+                }
+            }
+            let mut front = bit;
+            for d in 0..3 {
+                front = forward(c, front);
+                if front & pawns[o] != 0 {
+                    out.add(PAWN_FACING + seen * 6 + d, sign);
+                }
+                let next = (beside(front) & pawns[o]).count_ones();
+                if next != 0 {
+                    out.add(PAWN_FACING + seen * 6 + 3 + d, sign * next as i32);
+                }
+            }
             let lane = ahead(c, bit);
             let sides = beside(FILE_A << f);
             let opposed = usize::from(lane & pawns[o] != 0);
@@ -238,6 +296,9 @@ fn trace_pawns(pos: &Position, out: &mut impl Sink) -> [u64; 2] {
                 out.add(PHALANX + r, sign);
             }
         }
+        for sq in squares(passed[c] & beside(passed[c] | forward(c, passed[c]))) {
+            out.add(CONNECTED_PASSED + (sq ^ flip) / 8, sign);
+        }
         out.add(ISLANDS, sign * (files & !(files << 1)).count_ones() as i32);
 
         let centre = (k % 8).clamp(1, 6);
@@ -270,6 +331,17 @@ fn trace_pawns(pos: &Position, out: &mut impl Sink) -> [u64; 2] {
         out.add(KING_PAWN_DISTANCE + near, sign);
     }
     passed
+}
+
+/// Corner, centre of the back rank, second rank, or further out; ranks as seen by the king.
+#[inline(always)]
+fn king_zone(king: usize) -> usize {
+    match (king / 8, edge(king % 8)) {
+        (0, 0..=1) => 0,
+        (0, _) => 1,
+        (1, _) => 2,
+        _ => 3,
+    }
 }
 
 #[inline(always)]
@@ -317,12 +389,14 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
     let pawns = [p[0][0], p[1][0]];
     let reach = [pawn_reach(0, pawns[0]), pawn_reach(1, pawns[1])];
     let kings = [pos.king_sq(Color::White) as usize, pos.king_sq(Color::Black) as usize];
+    let zones = [king_zone(kings[0]), king_zone(kings[1] ^ 56)];
     let rings = [king_attacks(kings[0] as u8), king_attacks(kings[1] as u8)];
     // Squares attacked: by each piece type, by anything, and at least twice.
     let mut by = [[0u64; 6]; 2];
     let mut all = [0u64; 2];
     let mut twice = [0u64; 2];
     let mut units = [0i32; 2];
+    let mut attackers = [0usize; 2];
     for c in 0..2 {
         by[c][0] = reach[c];
         by[c][5] = rings[c];
@@ -357,10 +431,12 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
                 let hits = (att & zone & !reach[o]).count_ones() as i32;
                 if hits != 0 {
                     units[c] += hits + [0, 2, 2, 3, 4][t];
+                    attackers[c] |= 1 << (t - 1);
                 }
                 let moves = (att & area).count_ones() as usize;
-                out.add(OWN_PST + t * 64 + (sq ^ flip ^ own_mirror), sign);
-                out.add(ENEMY_PST + t * 64 + (sq ^ flip ^ enemy_mirror), sign);
+                let (near, far) = (t * 64 + (sq ^ flip ^ own_mirror), t * 64 + (sq ^ flip ^ enemy_mirror));
+                out.add_pair(OWN_PST + near, OWN_ZONE + zones[c] * 320 + near, sign);
+                out.add_pair(ENEMY_PST + far, ENEMY_ZONE + zones[o] * 320 + far, sign);
                 out.add(MOBILITY + (t - 1) * 28 + moves, sign);
                 out.add(KING_DISTANCE + (t - 1) * 8 + distance(sq, kings[o]), sign);
                 match t {
@@ -417,6 +493,7 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
         // Squares where the enemy holds firm: guarded by a pawn, or by two against one.
         let firm = reach[o] | twice[o] & !twice[c];
         let minor = by[c][1] | by[c][2];
+        let on_move = pos.stm.index() == c;
         for v in 0..5 {
             let targets = p[o][v];
             let mut hit = |term: usize, set: u64| {
@@ -431,8 +508,15 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
                 let held = if d == 1 { firm } else { !firm };
                 hit(THREAT_MINOR + d * 5 + v, targets & minor & held);
                 hit(THREAT_ROOK + d * 5 + v, targets & by[c][3] & held);
+                hit(THREAT_QUEEN + d * 5 + v, targets & by[c][4] & held);
             }
             hit(HANGING + v, targets & all[c] & !all[o]);
+            if on_move {
+                hit(ON_MOVE_HANGING + v, targets & all[c] & !all[o]);
+                if v > 0 {
+                    hit(ON_MOVE_PAWN + v, targets & reach[c]);
+                }
+            }
         }
         let loose = pos.occ[o] & rings[c] & !firm;
         if loose != 0 {
@@ -485,6 +569,9 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
             if checks & safe != 0 {
                 out.add(SAFE_CHECK + i, sign);
                 danger += [5, 3, 6, 5][i];
+                if on_move {
+                    out.add(ON_MOVE_CHECK, sign);
+                }
             } else if checks != 0 {
                 rough += 1;
             }
@@ -495,7 +582,21 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
         if soft != 0 {
             out.add(DANGER_WEAK, sign * soft.count_ones() as i32);
         }
+        out.add(ATTACKERS + attackers[c], sign);
         let armed = usize::from(p[c][4] != 0);
+        // Enemy pieces that shield their king from a line piece of ours.
+        let (diag, line) = (p[c][2] | p[c][4], p[c][3] | p[c][4]);
+        let snipers = bishop_attacks(k, pos.occ[c]) & diag | rook_attacks(k, pos.occ[c]) & line;
+        for s in squares(snipers) {
+            let between = crate::attacks::between_mask(k, s as u8) & pos.all;
+            if between.count_ones() == 1 {
+                for t in 1..5 {
+                    if between & p[o][t] != 0 {
+                        out.add(PINNED + t - 1, sign);
+                    }
+                }
+            }
+        }
         for (i, knot) in DANGER_KNOTS.into_iter().enumerate() {
             if danger > knot {
                 out.add(DANGER + armed * 6 + i, sign * (danger - knot).min(60));
@@ -571,6 +672,11 @@ impl Sink for Sum {
     fn add(&mut self, term: usize, count: i32) {
         debug_assert!(term < TERMS);
         self.0 += WEIGHTS[term] * count as i64;
+    }
+
+    #[inline(always)]
+    fn add_pair(&mut self, _: usize, zoned: usize, count: i32) {
+        self.0 += BOARDS[zoned - OWN_ZONE] * count as i64;
     }
 }
 

@@ -320,6 +320,8 @@ struct Frame {
     double_extensions: u32,
     /// Reduction the parent applied, in plies.
     reduction: i32,
+    /// Slot in `Tables::quiet` of the move played here, if it was quiet.
+    quiet_slot: Option<usize>,
 }
 
 const EMPTY_FRAME: Frame = Frame {
@@ -331,6 +333,7 @@ const EMPTY_FRAME: Frame = Frame {
     cutoffs: 0,
     double_extensions: 0,
     reduction: 0,
+    quiet_slot: None,
 };
 
 /// Frames before the root, so that a node can look back without a bounds check.
@@ -354,6 +357,8 @@ pub(super) struct NoNet {
     stop: Option<Arc<AtomicBool>>,
     aborted: Option<SearchTermination>,
     null_floor: usize,
+    /// Score of the previous search, from the side to move, which is the same side in a game.
+    last_score: Option<i32>,
     /// Extra threads' searches, which share the transposition table and nothing else.
     helpers: Vec<NoNet>,
 }
@@ -415,6 +420,7 @@ impl NoNet {
             stop: None,
             aborted: None,
             null_floor: 0,
+            last_score: None,
             helpers: Vec::new(),
         }
     }
@@ -441,7 +447,7 @@ impl NoNet {
         let l = &self.logs;
         let x = l[depth.min(63) as usize] * l[count.min(63) as usize] / 1024;
         if quiet {
-            1000 + x * 1024 / 2200
+            1150 + x * 1024 / 2000
         } else {
             200 + x * 1024 / 3300
         }
@@ -841,6 +847,20 @@ impl NoNet {
                 (NO_EVAL, NO_EVAL) => true,
                 (NO_EVAL, e) | (e, _) => eval > e,
             };
+        let before = self.frames[ply + BEFORE - 1];
+        if !root && !in_check && excluded.is_none() && before.eval != NO_EVAL {
+            // How much better the last move made things for the side that played it.
+            let swing = -(before.eval + eval);
+            if let Some(slot) = before.quiet_slot {
+                learn(&mut self.tables.quiet[slot], (swing * 7).clamp(-1200, 1200) + 50);
+            }
+            // The reduction was decided before the move was seen. Correct it.
+            if before.reduction >= 2 && swing >= -20 {
+                depth += 1;
+            } else if before.reduction >= 1 && depth >= 2 && swing < -110 {
+                depth -= 1;
+            }
+        }
         self.at(ply + 1).cutoffs = 0;
         self.at(ply + 1).killer = None;
         self.at(ply + 1).excluded = None;
@@ -881,6 +901,7 @@ impl NoNet {
                 let f = self.at(ply);
                 f.mv = None;
                 f.follow = usize::MAX;
+                f.quiet_slot = None;
                 let undo = pos.make_null();
                 self.table.prefetch(pos.hash);
                 let score = -self.node::<false>(pos, depth - r, -beta, 1 - beta, ply + 1, false);
@@ -904,6 +925,18 @@ impl NoNet {
                     }
                 }
             }
+            // The table already holds a score far above beta from a slightly shallower search.
+            if let Some(h) = hit {
+                let far = beta + 350;
+                if matches!(h.bound, Bound::Lower | Bound::Exact)
+                    && h.depth >= depth - 4
+                    && h.score >= far
+                    && h.score < TB_WIN - 1000
+                    && beta.abs() < TB_WIN - 1000
+                {
+                    return far;
+                }
+            }
             // A capture that beats beta by a margin at low depth will do so at full depth.
             let raised = beta + 190 - 50 * improving as i32;
             if depth >= 5
@@ -915,6 +948,7 @@ impl NoNet {
                     if !info.legal(pos, mv) || !see_ge(pos, mv, raised - eval) {
                         continue;
                     }
+                    self.at(ply).quiet_slot = None;
                     self.play(pos, mv, ply);
                     let mut score = -self.quiesce::<false>(pos, -raised, 1 - raised, ply + 1);
                     if score >= raised {
@@ -989,14 +1023,14 @@ impl NoNet {
                         };
                         from & 1 << mv.to != 0
                     };
-                    if !in_check && !near && d <= 8 && eval + 70 + 70 * d <= alpha {
+                    if !in_check && !near && d <= 8 && eval + 50 + 70 * d <= alpha {
                         picker.skip_quiets = true;
                         continue;
                     }
-                    if d <= 5 && history < -3500 * depth {
+                    if d <= 5 && history < -4300 * depth {
                         continue;
                     }
-                    if !see_ge(pos, mv, -22 * d * d) {
+                    if !see_ge(pos, mv, -26 * d * d) {
                         continue;
                     }
                 } else if order < 0 && !see_ge(pos, mv, -80 * depth) {
@@ -1008,7 +1042,7 @@ impl NoNet {
             let mut extension = 0;
             if let Some(h) = hit {
                 if !root
-                    && depth >= 7
+                    && depth >= 6
                     && Some(mv) == table_move
                     && excluded.is_none()
                     && h.depth >= depth - 3
@@ -1040,6 +1074,7 @@ impl NoNet {
 
             let nodes_before = self.tel.nodes;
             self.at(ply).double_extensions += (extension == 2) as u32;
+            self.at(ply).quiet_slot = quiet.then(|| Self::quiet_slot(&cx, mv));
             self.play(pos, mv, ply);
             let gives_check =
                 is_square_attacked(pos, enemy_king, pos.stm.flip(), pos.all);
@@ -1047,15 +1082,15 @@ impl NoNet {
             let mut score = -INF;
             if depth >= 2 && count > 1 + PV as i32 && (quiet || order < 0 || !on_pv) {
                 r += 1024 * cut as i32 + 512 * cut as i32;
-                r += 700 * !improving as i32;
+                r += 900 * !improving as i32;
                 r += 900 * (table_noisy && quiet) as i32;
                 r += 700 * (self.at(ply + 1).cutoffs > 3) as i32;
-                r -= 1100 * on_pv as i32;
+                r -= 900 * on_pv as i32;
                 r -= 500 * PV as i32;
-                r -= 900 * gives_check as i32;
+                r -= 1200 * gives_check as i32;
                 r -= 800 * in_check as i32;
                 r -= correction.abs() * 8;
-                r -= history * 1024 / if quiet { 8000 } else { 9000 };
+                r -= history * 1024 / if quiet { 9000 } else { 9000 };
                 let reduced = (full - r.div_euclid(1024)).clamp(1, full.max(1) + PV as i32);
                 self.at(ply).reduction = full - reduced;
                 self.tel.lmr_reductions += 1;
@@ -1243,7 +1278,7 @@ impl NoNet {
                 return best;
             }
             alpha = alpha.max(best);
-            futility = best + 130;
+            futility = best + 150;
         }
 
         let table_move = hit.and_then(|h| h.mv).filter(|&m| {
@@ -1390,6 +1425,7 @@ impl NoNet {
         let max_depth = opts.depth.clamp(1, MAX_PLY as u32 - 20) as i32;
         let mut score: i32 = 0;
         let (mut stable, mut last_best) = (0, None);
+        let mut past = [0i32; MAX_PLY + 1];
         for depth in 1..=max_depth {
             result.attempted_depth = depth as u32;
             let mut width = 14 + score.abs() / 40;
@@ -1457,13 +1493,18 @@ impl NoNet {
                 result.termination = SearchTermination::ProvenMate;
                 break;
             }
+            past[depth as usize] = s;
             stable = if best == last_best { stable + 1 } else { 0 };
             last_best = best;
             if let Some(soft) = opts.soft_time_ms {
                 let on_best = self.root_nodes.iter().find(|(m, _)| Some(*m) == best);
                 let share = on_best.map_or(0.5, |x| x.1 as f64 / self.tel.nodes.max(1) as f64);
-                let settle = [1.35, 1.15, 1.0, 0.92, 0.86][stable.min(4)];
-                let target = soft as f64 * settle * (1.9 - 1.35 * share);
+                let settle = [1.9, 1.35, 1.05, 0.88, 0.78][stable.min(4)];
+                // Take longer when the score is falling, within this search or since the last.
+                let since_last = self.last_score.map_or(-50, |l| l - s);
+                let drop = (past[(depth as usize).saturating_sub(4)] - s).max(since_last);
+                let fall = (1.0 + drop as f64 / 100.0).clamp(0.85, 1.6);
+                let target = soft as f64 * settle * fall * (1.9 - 1.35 * share);
                 if depth >= 5 && self.tel.elapsed_ms as f64 >= target {
                     result.termination = SearchTermination::SoftTime;
                     break;
@@ -1472,6 +1513,7 @@ impl NoNet {
         }
         self.tel.elapsed_ms = started.elapsed().as_millis() as u64;
         result.telemetry = self.tel;
+        self.last_score = Some(score);
         result
     }
 }

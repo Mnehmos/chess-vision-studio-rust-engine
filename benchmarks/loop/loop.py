@@ -57,6 +57,7 @@ DEFAULTS = {
     "check_every_kept": 5,
     "check_games": 1_000,
     "batch": 120,
+    "final_flagship": True,      # also play the flagship with its net in the final test
 }
 
 # What the agent may change. Everything else (match tools, tests, nets, dependencies, and
@@ -530,8 +531,9 @@ def final_plan(run: Run, stockfish: str | None) -> dict[str, tuple]:
                     # The same time management as benchmarks/ANCHOR_2026-09-11.md.
                     plan[f"{name}_vs_sf{elo}"] = ([*engine, "--smarttime"], opponent, timed,
                                                   openings)
-    plan["best_vs_flagship"] = (best, flagship, fixed, short)
-    plan["best_vs_flagship_clock"] = (best, flagship, timed, short)
+    if cfg.get("final_flagship", True):
+        plan["best_vs_flagship"] = (best, flagship, fixed, short)
+        plan["best_vs_flagship_clock"] = (best, flagship, timed, short)
     plan["best_vs_start"] = (best, start, fixed, sealed[:cfg["final_games"] // 2])
     plan["best_vs_start_clock"] = (best, start, timed, short)
     return plan
