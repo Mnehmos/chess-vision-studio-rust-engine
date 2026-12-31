@@ -43,8 +43,9 @@ from pathlib import Path
 
 OPTIONAL_TOP = {"pgnSha256"}
 # book/bookPositions/positionsUsed record the gate book a fixed-node SPRT played from
-# (2026-09-09 integrity fix); the schema's provenance allows additional fields.
-OPTIONAL_PROV = {"nodes", "openingsSha", "book", "bookPositions", "positionsUsed"}
+# (2026-09-09 integrity fix); bookOffset is where match_timed.py's slice of that book starts.
+# The schema's provenance allows additional fields.
+OPTIONAL_PROV = {"nodes", "openingsSha", "book", "bookPositions", "positionsUsed", "bookOffset"}
 BOUND_TOL = 0.01  # tolerance for bounds vs the alpha/beta-derived SPRT thresholds
 
 # INV-2 thresholds for performance-only acceptance.
