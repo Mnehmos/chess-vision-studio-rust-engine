@@ -276,10 +276,11 @@ fn main() {
         for x in &mut w[s.bias()..s.out()] { *x = 0.3; }
         for x in &mut w[s.out()..s.out_bias()] { *x = if adds { 0.0 } else { rng.unit() * 0.02 }; }
     }
-    let (a, b) = (loss(&held, &w, &s, TEST_MIX, curve), loss(&held, &w, &s, 1.0, curve));
+    let mut merged = vec![0f32; n];
+    merge(&w, &mut merged, &s);
+    let (a, b) = (loss(&held, &merged, &s, TEST_MIX, curve), loss(&held, &merged, &s, 1.0, curve));
     println!("start: held out {a:.5}, results only {b:.5}");
     let (mut m, mut v) = (vec![0f32; n], vec![0f32; n]);
-    let mut merged = vec![0f32; n];
     let mut grads: Vec<Vec<f32>> = (0..THREADS).map(|_| vec![0f32; n]).collect();
     let steps = (train.len() / batch) as f32 * epochs;
     let mut step = 0f32;
