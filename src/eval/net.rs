@@ -148,3 +148,35 @@ fn dot(sum: &[i16], weights: &[i16]) -> i32 {
         a.wrapping_add(x.wrapping_mul(w) as i32 * x as i32)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movegen::generate_legal_list;
+
+    #[test]
+    fn running_sums_match_a_fresh_start_after_every_move() {
+        let mut views = Views::new(&NET);
+        let mut pos =
+            Position::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+                .unwrap();
+        for step in 0..120 {
+            let moves = generate_legal_list(&mut pos);
+            if moves.is_empty() {
+                break;
+            }
+            pos.make(moves.get(step * 7 % moves.len()));
+            let fresh = Views::new(&NET).evaluate(&NET, &pos);
+            assert_eq!(views.evaluate(&NET, &pos), fresh, "{}", pos.to_fen());
+        }
+    }
+
+    #[test]
+    fn swapping_the_colours_keeps_the_score() {
+        let score = |fen: &str| Views::new(&NET).evaluate(&NET, &Position::from_fen(fen).unwrap());
+        assert_eq!(
+            score("2kr3r/ppp2p2/2n1b2p/2bqP1p1/8/P1N2NP1/1PP1QPBP/R4RK1 b - - 0 1"),
+            score("r4rk1/1pp1qpbp/p1n2np1/8/2BQp1P1/2N1B2P/PPP2P2/2KR3R w - - 0 1"),
+        );
+    }
+}
