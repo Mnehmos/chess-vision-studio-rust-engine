@@ -5,8 +5,10 @@
 //!
 //! The target for each quiet position mixes the chance of winning that the search score
 //! implies with the game's result (`--mix` is the result's share, moving to `--mix-end` over
-//! the run). With `--base 1` the net learns what to add to the handcrafted evaluation. Each input weight is the sum of one shared by all king sets and one of its own,
-//! so rare king positions still learn from common ones. Every 50th game is held out.
+//! the run). With `--base 1` the net learns what to add to the handcrafted evaluation. Each
+//! input weight is the sum of one shared by all king sets and one of its own, so rare king
+//! positions still learn from common ones. One block of 2,000 lines in 50 is held out.
+//! `--from OUT.net.raw` starts from an earlier net; with `--epochs 0` that only measures it.
 use cvs_bitboard_core::eval::net::{output, view, INPUTS, OUTPUTS, SCALE, SETS, UNIT, WEIGHT};
 use cvs_bitboard_core::eval::terms::Evaluator;
 use cvs_bitboard_core::Position;
