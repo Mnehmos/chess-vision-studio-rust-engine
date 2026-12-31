@@ -13,6 +13,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import math
 import os
 import random
 import secrets
@@ -54,6 +55,12 @@ DEFAULTS = {
     # Stockfish strength limits each engine meets in the final test, and games at each.
     "anchor_levels": {"best": [2400, 2600, 2800, 3000], "flagship": [2200, 2400, 2600, 2800]},
     "anchor_games": 200,
+    # An outside yardstick: full-strength Stockfish on its own small node budget. Each candidate
+    # plays it on the openings the best version played it on. Empty path: no yardstick.
+    "yardstick": "",
+    "yardstick_nodes": 3_000,
+    "yardstick_games": 1_200,
+    "yardstick_drop": 10,        # Elo the candidate may score below the best version
     "check_every_kept": 5,
     "check_games": 1_000,
     "batch": 120,
@@ -283,7 +290,7 @@ def make_config(overrides: list[str]) -> dict:
             raise Refused(f"unknown setting {key!r}; known: {', '.join(DEFAULTS)}")
         config[key] = json.loads(value)
     for key in ("screen_games", "match_cap", "timed_cap", "check_games", "final_games",
-                "final_timed_games", "anchor_games", "batch"):
+                "final_timed_games", "anchor_games", "yardstick_games", "batch"):
         if config[key] < 2 or config[key] % 2:
             raise Refused(f"{key} must be a positive even number")
     if max(config["final_games"], config["final_timed_games"], config["anchor_games"]) // 2 > config["sealed_openings"]:
@@ -410,6 +417,8 @@ def cmd_round(args) -> None:
     if kept:
         state["best_commit"] = commit
         state["kept"] += 1
+        if "yardstick" in results:
+            state["yardstick"] = results["yardstick"]
         for name in ("uci", "selfplay"):
             # An engine of the last match may still be exiting, and a running program cannot be
             # overwritten, so replace the file instead.
@@ -451,6 +460,18 @@ def run_tests(run: Run, n: int) -> tuple[dict, bool, str]:
         return results, False, ("the match test rejected it" if r["boundary"] == "lower"
                                 else "the match test reached its cap without a clear gain")
 
+    if cfg.get("yardstick"):
+        if "yardstick" not in run.state:
+            run.state["yardstick"] = play_yardstick(run, f"round-{n:04d}-yardstick-best", base)
+            run.save()
+        old = run.state["yardstick"]
+        r = results["yardstick"] = play_yardstick(run, f"round-{n:04d}-yardstick", cand)
+        if r.get("faults"):
+            return results, False, fault
+        r["gain"] = round(score_elo(r["score"]) - score_elo(old["score"]), 1)
+        if r["gain"] < -cfg["yardstick_drop"]:
+            return results, False, "it scores worse against Stockfish than the best version does"
+
     timed = referee.Limits(base=cfg["timed_tc"][0], inc=cfg["timed_tc"][1])
     r = results["timed"] = play_match(run, f"round-{n:04d}-timed", cand, base, timed,
                                       run.take_openings(cfg["timed_cap"] // 2), cfg["timed_elo"])
@@ -459,6 +480,23 @@ def run_tests(run: Run, n: int) -> tuple[dict, bool, str]:
     if r["boundary"] == "lower" or (r["boundary"] == "none" and r["score"] < 0.5):
         return results, False, "it loses strength when both sides get the same clock"
     return results, True, "passed every test"
+
+
+def score_elo(score: float) -> float:
+    score = min(max(score, 0.001), 0.999)
+    return -400 * math.log10(1 / score - 1)
+
+
+def yardstick(cfg: dict) -> list[str]:
+    return [cfg["yardstick"], f"nodes:{cfg['yardstick_nodes']}"]
+
+
+def play_yardstick(run: Run, label: str, engine: list[str]) -> dict:
+    """`engine` against the yardstick. The openings come from the end of the working set and
+    are the same every time, so that versions can be compared."""
+    cfg = run.config
+    fens = read_openings(run.hidden / "openings.epd")[-(cfg["yardstick_games"] // 2):]
+    return play_match(run, label, engine, yardstick(cfg), referee.Limits(nodes=cfg["nodes"]), fens)
 
 
 def write_sprt_record(run: Run, n: int, verdict: dict, entry: dict) -> None:
@@ -534,6 +572,10 @@ def final_plan(run: Run, stockfish: str | None) -> dict[str, tuple]:
     if cfg.get("final_flagship", True):
         plan["best_vs_flagship"] = (best, flagship, fixed, short)
         plan["best_vs_flagship_clock"] = (best, flagship, timed, short)
+    if cfg.get("yardstick"):
+        for name, engine in (("best", best), ("start", start)):
+            plan[f"{name}_vs_yardstick"] = (engine, yardstick(cfg), fixed,
+                                            sealed[:cfg["yardstick_games"] // 2])
     plan["best_vs_start"] = (best, start, fixed, sealed[:cfg["final_games"] // 2])
     plan["best_vs_start_clock"] = (best, start, timed, short)
     return plan

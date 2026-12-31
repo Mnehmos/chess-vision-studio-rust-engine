@@ -53,6 +53,15 @@ class Referee(unittest.TestCase):
         r = play_game(Scripted(*winner), Scripted(*loser), Job(0, START, False), self.nodes)
         self.assertEqual((r.score, r.reason), (1.0, "checkmate"))
 
+    def test_an_engine_can_have_its_own_node_budget(self):
+        sent = []
+        engine = referee.Engine.__new__(referee.Engine)
+        engine.own_nodes, engine.send = 3000, sent.append
+        engine.wait_for = lambda token: "bestmove e2e4"
+        engine.best_move("position startpos", "go nodes 20000")
+        engine.best_move("position startpos", "go wtime 1 btime 1 winc 0 binc 0")
+        self.assertEqual(sent[1::2], ["go nodes 3000", "go wtime 1 btime 1 winc 0 binc 0"])
+
     def test_repetition_is_a_draw(self):
         a, b = ["g1f3", "f3g1"] * 3, ["g8f6", "f6g8"] * 3
         r = play_game(Scripted(*a), Scripted(*b), Job(0, START, True), self.nodes)
@@ -164,6 +173,31 @@ class Final(unittest.TestCase):
                 self.assertEqual(played, ["final-x", "final-y", "final-y"])
                 with self.assertRaises(loop.Refused):
                     loop.cmd_final(args)
+
+
+
+class Yardstick(unittest.TestCase):
+    def decide(self, best, cand):
+        """Whether a candidate that passes everything else is kept."""
+        run = mock.Mock(config={**loop.DEFAULTS, "yardstick": "sf"}, state={}, hidden=Path("."))
+        run.binary = lambda version, name="uci": Path(version)
+
+        def play(run, label, engine, *rest):
+            score = {"yardstick": cand, "best": best}.get(label.split("-")[-1], 0.6)
+            return {"score": score, "boundary": "upper"}
+
+        with mock.patch.object(loop, "play_match", play), \
+                mock.patch.object(loop, "read_openings", lambda path: ["x"] * 2000):
+            return loop.run_tests(run, 1)
+
+    def test_a_clear_loss_against_the_yardstick_discards_the_change(self):
+        results, kept, _ = self.decide(best=0.50, cand=0.45)
+        self.assertFalse(kept)
+        self.assertNotIn("timed", results)
+
+    def test_a_small_loss_or_a_gain_goes_on(self):
+        self.assertTrue(self.decide(best=0.50, cand=0.49)[1])
+        self.assertTrue(self.decide(best=0.50, cand=0.55)[1])
 
 
 if __name__ == "__main__":

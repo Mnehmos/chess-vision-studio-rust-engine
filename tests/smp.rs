@@ -31,11 +31,13 @@ fn smp_returns_legal_move_and_matches_single_on_tactics() {
     let fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
     let mut pos1 = Position::from_fen(fen).unwrap();
     let mut s1 = Searcher::new(Default::default(), None);
-    let r1 = s1.search(&mut pos1, opts(5, 1));
+    // Depth 5 is too shallow to compare: one line decides the score there, and whether a
+    // thread sees it in time is chance.
+    let r1 = s1.search(&mut pos1, opts(8, 1));
 
     let mut pos4 = Position::from_fen(fen).unwrap();
     let mut s4 = Searcher::new(Default::default(), None);
-    let r4 = s4.search(&mut pos4, opts(5, 4));
+    let r4 = s4.search(&mut pos4, opts(8, 4));
 
     let legal = generate_legal(&mut Position::from_fen(fen).unwrap());
     assert!(
