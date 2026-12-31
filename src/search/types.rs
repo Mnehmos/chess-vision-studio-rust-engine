@@ -216,6 +216,9 @@ pub struct SearchOptions {
     /// calm, sound improvements CVS empirically skips get tried earlier among quiets.
     /// Ordering-only within the quiet band -> cannot change the alpha-beta value.
     pub root_safe_quiet: bool,
+    /// Use the search built for the handcrafted evaluation when no net is loaded
+    /// (`--no-nonet-search` falls back to the net's search).
+    pub nonet_search: bool,
 }
 
 impl Default for SearchOptions {
@@ -317,6 +320,7 @@ impl Default for SearchOptions {
             book: true,
             root_diagnostics: false,
             root_safe_quiet: false,
+            nonet_search: true,
         }
     }
 }
@@ -420,6 +424,8 @@ impl SearchOptions {
             "--no-shuffled-geometry",
             self.shuffled_geometry,
         );
+        self.nonet_search =
+            toggle("--nonet-search", "--no-nonet-search", self.nonet_search);
         self.root_safe_quiet = toggle(
             "--rootsafequiet",
             "--no-rootsafequiet",

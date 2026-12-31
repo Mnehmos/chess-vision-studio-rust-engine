@@ -1,9 +1,9 @@
 //! Evaluation terms learned from the engine's own games.
 //!
 //! The evaluation is a sum of (middlegame, endgame) pairs tapered by `phase_units`. The terms
-//! are listed once, in `trace`; `contribution` adds up their fitted weights and
-//! `fit/evalfit` collects the same terms as training rows, so the two cannot disagree.
-//! `learned_eval.bin` is written by `fit/evalfit` and is added to the handcrafted score.
+//! are listed once, in `trace`, and `contribution` adds up their weights.
+//! `learned_eval.bin` was fitted in the pilot run and is added to the handcrafted score. The
+//! no-net search no longer uses this; it has its own evaluation in `terms.rs`.
 use crate::attacks::{bishop_attacks, king_attacks, knight_attacks, rook_attacks};
 use crate::{Color, Piece, Position};
 

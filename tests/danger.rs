@@ -48,6 +48,8 @@ fn danger_extension_is_off_by_default_and_bounded_when_on() {
         &mut p,
         SearchOptions {
             depth: 2,
+            // Tests an option of the net's search.
+            nonet_search: false,
             ..Default::default()
         },
     );
@@ -59,6 +61,7 @@ fn danger_extension_is_off_by_default_and_bounded_when_on() {
         SearchOptions {
             depth: 2,
             danger_extension: true,
+            nonet_search: false,
             ..Default::default()
         },
     );

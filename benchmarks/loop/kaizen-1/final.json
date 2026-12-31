@@ -1,0 +1,40 @@
+{
+ "time": "2026-12-30T14:44:06+0000",
+ "event": "final",
+ "best": "f254807f6ab1e7e6d26a9fccc36a312921f2ee49",
+ "results": {
+  "best_vs_sf3190": {
+   "games": 400,
+   "wins": 121,
+   "losses": 172,
+   "draws": 107,
+   "score": 0.4363,
+   "elo": -44.5,
+   "eloMargin95": 29.3,
+   "limits": "10+0.1",
+   "seconds": 3397
+  },
+  "best_vs_start": {
+   "games": 1000,
+   "wins": 465,
+   "losses": 202,
+   "draws": 333,
+   "score": 0.6315,
+   "elo": 93.6,
+   "eloMargin95": 17.9,
+   "limits": "nodes:20000",
+   "seconds": 511
+  },
+  "best_vs_start_clock": {
+   "games": 400,
+   "wins": 142,
+   "losses": 68,
+   "draws": 190,
+   "score": 0.5925,
+   "elo": 65.0,
+   "eloMargin95": 24.7,
+   "limits": "10+0.1",
+   "seconds": 3125
+  }
+ }
+}

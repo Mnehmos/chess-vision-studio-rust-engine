@@ -16,6 +16,7 @@ fn search(fen: &str, see_verify: bool, depth: u32) -> SearchResult {
         SearchOptions {
             depth,
             see_verify,
+            nonet_search: false, // an option of the net's search
             threads: 1,
             ..Default::default()
         },
