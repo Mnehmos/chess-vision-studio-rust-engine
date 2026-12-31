@@ -94,6 +94,13 @@ def test_book_provenance_fields_accepted():
     assert lp.lint_record(rec) == []
 
 
+def test_timed_match_book_offset_accepted():
+    """match_timed.py records where its slice of the opening book starts."""
+    rec = load("sprt-promote-valid.json")
+    rec["provenance"].update({"book": "openings-inv1-20260909.epd", "bookOffset": 200})
+    assert lp.lint_record(rec) == []
+
+
 def test_elo1_must_exceed_elo0():
     rec = load("sprt-promote-valid.json")
     rec["elo1"] = rec["elo0"]
