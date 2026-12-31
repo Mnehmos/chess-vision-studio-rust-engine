@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "generator": "benchmarks/scripts/build_switch_registry.py",
   "sources": {
-    "typesRsSha256": "6ded35b7bb10b28810af65b20c8d8cf90eedd441d4ba25d8e52a5850fa2116f3",
+    "typesRsSha256": "f98fdc6500f211ee21fbea46d7c232c4db022acb023a76e832fdd2f76ef74a60",
     "gateRecords": 53
   },
   "labStateMapping": {
@@ -519,6 +519,16 @@
       "labState": "PROPOSED"
     },
     {
+      "id": "nonet-search",
+      "kind": "toggle",
+      "field": "nonet_search",
+      "on": "--nonet-search",
+      "off": "--no-nonet-search",
+      "default": true,
+      "doc": "Use the search built for the handcrafted evaluation when no net is loaded (`--no-nonet-search` falls back to the net's search).",
+      "labState": "PROPOSED"
+    },
+    {
       "id": "null",
       "kind": "toggle",
       "field": "null_move",
@@ -961,6 +971,16 @@
         ]
       },
       "labState": "INCONCLUSIVE"
+    },
+    {
+      "id": "small-net",
+      "kind": "toggle",
+      "field": "small_net",
+      "on": "--small-net",
+      "off": "--no-small-net",
+      "default": true,
+      "doc": "Let that search evaluate with the small built-in net (`--no-small-net` leaves only the handcrafted evaluation).",
+      "labState": "PROPOSED"
     },
     {
       "id": "syzygy",

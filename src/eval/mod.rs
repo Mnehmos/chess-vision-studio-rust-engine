@@ -7,6 +7,7 @@
 //!   Rung-2 head. Parity target: TS float within tolerance on a curated FEN suite.
 pub mod cvs_features;
 pub mod learned;
+pub mod net;
 pub mod nnue;
 pub mod pst;
 pub mod residual_hybrid;

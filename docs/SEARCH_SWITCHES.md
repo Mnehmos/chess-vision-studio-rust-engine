@@ -32,6 +32,7 @@ earlier records stay in the JSON `history`.
 | `lmr2` | `--lmr2` / `--no-lmr2` | off | PROPOSED | — |  |
 | `loglmr` | `--loglmr` / `--no-loglmr` | on | SUPPORTED | `loglmr-gate-20260909b/loglmr` (1030, +2.965) |  |
 | `matett` | `--matett` / `--no-matett` | on | PROPOSED | — |  |
+| `nonet_search` | `--nonet-search` / `--no-nonet-search` | on | PROPOSED | — |  |
 | `null_move` | `--null` / `--no-null` | on | PROPOSED | — |  |
 | `pawnhist` | `--pawnhist` / `--no-pawnhist` | off | REJECTED | `pawnhist-gate-20260912/pawnhist` (1236, -2.960) |  |
 | `pinmovegen` | `--pinmovegen` / `--no-pinmovegen` | on | INCONCLUSIVE | `pinmovegen-gate-20260912/pinmovegen` (4000, -1.877) | default ON without an upper-bound record (retained/perf/correctness change) |
@@ -54,6 +55,7 @@ earlier records stay in the JSON `history`.
 | `sf_quiet_see` | `--sfquietsee` / `--no-sfquietsee` | on | PROPOSED | — |  |
 | `shuffled_geometry` | `--shuffled-geometry` / `--no-shuffled-geometry` | off | PROPOSED | — |  |
 | `singular` | `--singular` / `--no-singular` | off | INCONCLUSIVE | `inv1-ladder-20260909/singular` (3000, +2.672) |  |
+| `small_net` | `--small-net` / `--no-small-net` | on | PROPOSED | — |  |
 | `syzygy` | `--syzygy` / `--no-syzygy` | on | PROPOSED | — |  |
 | `use_tt` | `--tt` / `--no-tt` | on | PROPOSED | — |  |
 | `tt_prune_store` | `--tt-prune-store` / `--no-tt-prune-store` | on | PROPOSED | — |  |

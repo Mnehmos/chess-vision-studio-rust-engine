@@ -219,6 +219,9 @@ pub struct SearchOptions {
     /// Use the search built for the handcrafted evaluation when no net is loaded
     /// (`--no-nonet-search` falls back to the net's search).
     pub nonet_search: bool,
+    /// Let that search evaluate with the small built-in net (`--no-small-net` leaves only the
+    /// handcrafted evaluation).
+    pub small_net: bool,
 }
 
 impl Default for SearchOptions {
@@ -321,6 +324,7 @@ impl Default for SearchOptions {
             root_diagnostics: false,
             root_safe_quiet: false,
             nonet_search: true,
+            small_net: true,
         }
     }
 }
@@ -426,6 +430,7 @@ impl SearchOptions {
         );
         self.nonet_search =
             toggle("--nonet-search", "--no-nonet-search", self.nonet_search);
+        self.small_net = toggle("--small-net", "--no-small-net", self.small_net);
         self.root_safe_quiet = toggle(
             "--rootsafequiet",
             "--no-rootsafequiet",

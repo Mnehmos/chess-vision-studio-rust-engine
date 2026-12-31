@@ -6,6 +6,10 @@ repo's engine run with no arguments, so the neural net is off and the evaluation
 handcrafted. The idea comes from
 [Beating Neural Nets with Code](https://github.com/Trinkle23897/beating-neural-nets).
 
+Since the small net in `src/eval/net.rs`, the engine run with no arguments does use a net.
+The no-net engine is that one with `--no-small-net`. For a new no-net run, first commit
+`small_net: false` in `src/search/types.rs` and start from that commit.
+
 `start.json` describes the starting version and how it plays ten fixed positions. `init`
 refuses to begin from an engine that plays them differently.
 
