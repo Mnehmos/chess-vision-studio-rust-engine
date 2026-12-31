@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "experimentId": "loop-no-net-3000/round-0001",
+  "baselineId": "loop-no-net-3000/698f341a2be6",
+  "candidateId": "loop-no-net-3000/820a8544929d",
+  "elo0": 0.0,
+  "elo1": 10.0,
+  "alpha": 0.05,
+  "beta": 0.05,
+  "games": 112,
+  "wins": 104,
+  "losses": 1,
+  "draws": 7,
+  "llr": 4.3797,
+  "lowerBound": -2.9444,
+  "upperBound": 2.9444,
+  "boundary": "upper",
+  "decision": "promote",
+  "pgnSha256": null,
+  "provenance": {
+    "engineSha": "e0c4d50babd0377ad0b2a757275cb941427887d921af4d4c59b3894653b5917d",
+    "netSha": "none",
+    "candArgs": [],
+    "baseArgs": [],
+    "tc": "nodes:40000",
+    "nodes": 40000,
+    "threads": 1,
+    "openingsSha": "6dface4a90422974203fe96889ff874d2cbbc039467b1ce79dee8ce17668077a"
+  }
+}

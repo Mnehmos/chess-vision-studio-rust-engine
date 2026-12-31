@@ -6,10 +6,12 @@
 //!   the handcrafted eval; with the trained mixed weights it reproduces the gated
 //!   Rung-2 head. Parity target: TS float within tolerance on a curated FEN suite.
 pub mod cvs_features;
+pub mod learned;
 pub mod nnue;
 pub mod pst;
 pub mod residual_hybrid;
 pub mod rung2;
+pub mod terms;
 pub mod weights;
 
 pub use cvs_features::{extract_cvs_features, registry_hash, CvsActiveFeatures, CVS_INPUT_DIM};
@@ -139,6 +141,8 @@ pub fn evaluate_white_float_nonterminal(
     } else {
         -w.tempo
     };
+
+    score += learned::contribution(pos, units);
 
     if let Some(r2w) = r2 {
         score += rung2_contribution(pos, r2w);

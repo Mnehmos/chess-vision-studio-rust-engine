@@ -1,5 +1,8 @@
 use super::*;
 
+/// History units per natural-log unit of the learned quiet prior.
+const PRIOR_WEIGHT: i32 = 1024;
+
 /// Everything the per-move ordering score needs that is constant across one
 /// node's move list (resolved once per node by `order_ctx`).
 #[derive(Clone, Copy)]
@@ -9,6 +12,8 @@ pub(super) struct OrderCtx {
     killers: [Option<Move>; 2],
     counter: Option<Move>,
     ch_key: Option<(Piece, u8)>,
+    /// Learned quiet prior; None when a neural net evaluates, which it was not tested with.
+    prior: Option<super::quiet_prior::PriorCtx>,
 }
 
 impl Searcher {
@@ -415,7 +420,8 @@ impl Searcher {
         } else {
             None
         };
-        OrderCtx { side, pkey, killers, counter, ch_key }
+        let prior = self.nnue.is_none().then(|| super::quiet_prior::PriorCtx::new(pos));
+        OrderCtx { side, pkey, killers, counter, ch_key, prior }
     }
 
     /// Score one move for ordering. Ordering-only — values are unaffected.
@@ -427,7 +433,7 @@ impl Searcher {
         ply: u32,
         ctx: &OrderCtx,
     ) -> i32 {
-        let &OrderCtx { side, pkey, killers, counter, ch_key } = ctx;
+        let &OrderCtx { side, pkey, killers, counter, ch_key, .. } = ctx;
         if Some(*m) == tt_move {
             return 1_000_000_000;
         }
@@ -450,6 +456,9 @@ impl Searcher {
             return 699_999 + self.lane_bonus(pos, *m, ply);
         }
         let mut s = self.history[Self::history_idx(side, *m)] + self.lane_bonus(pos, *m, ply);
+        if let (Some(prior), Some((_, mp))) = (&ctx.prior, pos.piece_at(m.from)) {
+            s += prior.score(pos, mp, *m) * PRIOR_WEIGHT / 1024;
+        }
         // Root safe-quiet boost (--rootsafequiet): targets the measured #1 weakness
         // (missed-safe-quiet, 57-58% of POSITIONAL/KING_DEFENSE misses vs SF-d24).
         // At the root, a quiet whose destination the opponent does NOT control is a

@@ -28,3 +28,6 @@ training/gen10/corpus*/
 # scratch output (not evidence)
 tmp-test/
 training/gen10/out/
+
+# self-improving loop runs (benchmarks/loop)
+/loop-runs/

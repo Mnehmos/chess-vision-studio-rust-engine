@@ -15,9 +15,13 @@ fn pos(fen: &str) -> Position {
 
 #[test]
 fn startpos_near_equality() {
-    // Only the tempo term should remain; PSTs and material are symmetric.
-    let mut p = pos(START_FEN);
-    assert!(evaluate_white(&mut p, &ValueWeights::default(), None).abs() <= 20);
+    // Only the tempo terms should remain; every other term is symmetric. The learned
+    // evaluation adds its own tempo term to the handcrafted 10 cp.
+    let mut white = pos(START_FEN);
+    let mut black = pos(&START_FEN.replace(" w ", " b "));
+    let tempo = evaluate_white(&mut white, &ValueWeights::default(), None);
+    assert_eq!(tempo, -evaluate_white(&mut black, &ValueWeights::default(), None));
+    assert!((1..=40).contains(&tempo), "tempo {tempo}");
 }
 
 #[test]

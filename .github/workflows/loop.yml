@@ -1,0 +1,19 @@
+name: loop
+
+# Runs the unit tests of the self-improving loop's runner and referee. No engine is built.
+on:
+  push:
+    paths: ["benchmarks/loop/**", "benchmarks/scripts/sprt_runner.py"]
+  pull_request:
+    paths: ["benchmarks/loop/**", "benchmarks/scripts/sprt_runner.py"]
+
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install chess==2.1.0
+      - run: python benchmarks/loop/test_loop.py

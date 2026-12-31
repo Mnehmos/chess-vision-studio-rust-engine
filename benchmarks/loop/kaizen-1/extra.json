@@ -1,0 +1,28 @@
+{
+ "note": "Added after the final test. Scores are for this repo's engine.",
+ "start_vs_sf3190": {
+  "games": 400,
+  "wins": 131,
+  "losses": 167,
+  "draws": 102,
+  "score": 0.455,
+  "elo": -31.4,
+  "eloMargin95": 29.5,
+  "limits": "10+0.1",
+  "seconds": 3473
+ },
+ "start_vs_full_sf_3000_nodes": {
+  "games": 1200,
+  "wins": 405,
+  "losses": 518,
+  "draws": 277,
+  "limits": "nodes:20000 against go nodes 3000"
+ },
+ "new_vs_full_sf_3000_nodes": {
+  "games": 1200,
+  "wins": 482,
+  "losses": 422,
+  "draws": 296,
+  "limits": "nodes:20000 against go nodes 3000"
+ }
+}
