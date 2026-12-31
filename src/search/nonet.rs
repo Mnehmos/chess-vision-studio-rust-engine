@@ -6,6 +6,7 @@
 //! from its own results while it plays.
 use super::{SearchIteration, SearchOptions, SearchResult, SearchResultSource, SearchTermination};
 use super::{RootScope, Telemetry, MATE_SCORE};
+use crate::eval::net::{Views, NET};
 use crate::eval::terms::Evaluator;
 use crate::attacks::{
     bishop_attacks, is_square_attacked, king_attacks, knight_attacks, pawn_attacks, rook_attacks,
@@ -355,6 +356,8 @@ pub(super) struct NoNet {
     root_scope: RootScope,
     tb: Option<Arc<crate::syzygy::Syzygy>>,
     evaluator: Evaluator,
+    /// Running sums of the small net, when it is in use.
+    views: Option<Views>,
     tel: Telemetry,
     max_nodes: u64,
     deadline: Option<Instant>,
@@ -418,6 +421,7 @@ impl NoNet {
             root_scope: RootScope::All,
             tb: None,
             evaluator: Evaluator::default(),
+            views: None,
             tel: Telemetry::default(),
             max_nodes: u64::MAX,
             deadline: None,
@@ -476,13 +480,18 @@ impl NoNet {
     // ── evaluation ───────────────────────────────────────────────────────────
 
     fn evaluate(&mut self, pos: &Position) -> i32 {
-        let white = self.evaluator.white(pos);
-        let v = if pos.stm == Color::White { white } else { -white };
+        let (mut v, adds) = match &mut self.views {
+            Some(views) => (views.evaluate(&NET, pos), NET.adds),
+            None => (0, true),
+        };
+        if adds {
+            let white = self.evaluator.white(pos);
+            v += if pos.stm == Color::White { white } else { -white };
+        }
         // Advantages count for more while there is material left to win with.
         let men = |t: usize| (pos.pieces[0][t] | pos.pieces[1][t]).count_ones() as i32;
         let material = men(0) + 3 * (men(1) + men(2)) + 5 * men(3) + 9 * men(4);
-        let v = v * (1024 + 4 * (material - 45)) / 1024;
-        v.clamp(-EVAL_LIMIT, EVAL_LIMIT)
+        (v * (1024 + 4 * (material - 45)) / 1024).clamp(-EVAL_LIMIT, EVAL_LIMIT)
     }
 
     fn correction_slots(&self, pos: &Position, ply: usize) -> [usize; 5] {
@@ -1411,6 +1420,9 @@ impl NoNet {
         let started = Instant::now();
         self.deadline = opts.max_time_ms.map(|ms| started + std::time::Duration::from_millis(ms));
         self.max_nodes = opts.max_nodes.unwrap_or(u64::MAX);
+        if opts.small_net != self.views.is_some() {
+            self.views = opts.small_net.then(|| Views::new(&NET));
+        }
         self.aborted = None;
         self.tel = Telemetry::default();
         self.generation = self.generation.wrapping_add(1) & 31;
