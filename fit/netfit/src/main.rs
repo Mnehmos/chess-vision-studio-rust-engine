@@ -14,7 +14,8 @@
 //!   netfit teach OUT.rows A.net,B.net RECORDS.jsonl...
 //!
 //! writes training rows that carry the mean answer of the nets given, for `--rows OUT.rows
-//! --soft 0.7`: seven tenths of the target is then theirs.
+//! --soft 0.7`: seven tenths of the target is then theirs. `--parts N` holds only one Nth of the
+//! rows in memory at a time; give `teach` the files in random order then.
 //!
 //!   netfit check A.net RECORDS.jsonl...
 //!
@@ -133,8 +134,8 @@ fn inputs(r: &Row, out: &mut [[u32; 32]; 2]) -> usize {
         for i in 0..n {
             let (p, sq) = list[i];
             let plane = (p / 6 ^ side) * 6 + p % 6;
-            let state = r.states >> (2 * i) & 3;
-            out[v][i] = (((set * 4 + state as usize) * 12 + plane) * 64 + (sq ^ flip ^ mirror)) as u32;
+            let state = (r.states >> (2 * i) & 3) as usize;
+            out[v][i] = (((set * STATES + state) * 12 + plane) * 64 + (sq ^ flip ^ mirror)) as u32;
         }
     }
     n
@@ -340,6 +341,19 @@ fn teach(out: &str, nets: &str, files: &[String]) {
     std::thread::scope(|t| (0..THREADS).for_each(|_| { t.spawn(work); }));
 }
 
+/// Reads `n` rows of a file that `teach` wrote, from row `first` on.
+fn load(mut f: &std::fs::File, first: u64, n: usize, rows: &mut Vec<Row>) {
+    use std::io::{Read, Seek, SeekFrom};
+    rows.clear();
+    rows.reserve_exact(n);
+    f.seek(SeekFrom::Start(first * size_of::<Row>() as u64)).unwrap();
+    // SAFETY: the same program wrote the file, and every value of every field is valid.
+    unsafe {
+        f.read_exact(std::slice::from_raw_parts_mut(rows.as_mut_ptr().cast(), n * size_of::<Row>())).unwrap();
+        rows.set_len(n);
+    }
+}
+
 const _: () = assert!(size_of::<Row>() == 8 + 16 + 8 + 2 + 2 + 2 + 1 + 1);
 
 /// The held-out loss of a net as the engine computes it, in whole numbers. It should match what
@@ -396,7 +410,7 @@ fn main() {
     let batch = get("batch", 16384.0) as usize;
     let mut rng = Rng(get("seed", 1.0) as u64);
 
-    let taught = opts.contains_key("rows");
+    let only_held = opts.contains_key("rows");
     // Consecutive rows with one result belong together, so whole blocks of lines are held out.
     let next = std::sync::Mutex::new(files.iter());
     let parts: Vec<(Vec<Row>, Vec<Row>)> = std::thread::scope(|t| {
@@ -408,7 +422,7 @@ fn main() {
                 let r = std::io::BufReader::new(std::fs::File::open(f).expect(f));
                 for (i, l) in r.lines().enumerate() {
                     if let Some(x) = pack(&l.unwrap(), &mut terms, adds) {
-                        if held_out(i) { b.push(x) } else if !taught { a.push(x) }
+                        if held_out(i) { b.push(x) } else if !only_held { a.push(x) }
                     }
                 }
             }
@@ -420,21 +434,14 @@ fn main() {
         train.extend(a);
         held.extend(b);
     }
-    if let Some(p) = opts.get("rows") {
-        // Rows from `netfit teach` take the place of the records', which are still held out.
-        let mut f = std::fs::File::open(p).unwrap();
-        let n = f.metadata().unwrap().len() as usize / size_of::<Row>();
-        train = Vec::with_capacity(n);
-        if !adds {
-            panic!("--rows needs --base 1");
-        }
-        // SAFETY: the same program wrote them, and every value of every field is valid.
-        unsafe {
-            std::io::Read::read_exact(&mut f, std::slice::from_raw_parts_mut(train.as_mut_ptr().cast(), n * size_of::<Row>())).unwrap();
-            train.set_len(n);
-        }
-    }
-    println!("{} rows, {} held out", train.len(), held.len());
+    // Rows from `netfit teach` take the place of the records', which are still held out.
+    let taught = opts.get("rows").map(|p| {
+        assert!(adds, "--rows needs --base 1");
+        std::fs::File::open(p).expect(p)
+    });
+    let parts = taught.as_ref().map_or(1, |_| get("parts", 1.0) as u64);
+    let size = taught.as_ref().map_or(train.len(), |f| f.metadata().unwrap().len() as usize / size_of::<Row>());
+    println!("{size} rows, {} held out", held.len());
     let many: Vec<Row> = held.iter().filter(|r| r.all.count_ones() >= 18).copied().collect();
 
     let n = s.len();
@@ -454,77 +461,83 @@ fn main() {
     println!("start: held out {a:.5}, results only {b:.5}, 18+ pieces {:.5} {:.5}", loss(&many, &merged, &s, TEST_MIX, curve), loss(&many, &merged, &s, 1.0, curve));
     let (mut m, mut v) = (vec![0f32; n], vec![0f32; n]);
     let mut grads: Vec<Vec<f32>> = (0..THREADS).map(|_| vec![0f32; n]).collect();
-    let steps = (train.len() / batch) as f32 * epochs;
+    let each = size / parts as usize;
+    let steps = (each / batch * parts as usize) as f32 * epochs;
     let mut step = 0f32;
     let started = std::time::Instant::now();
     let limit = 127.0 / WEIGHT as f32;
     let (decay, shared) = (get("decay", 0.0), s.shared());
     for epoch in 0..epochs as usize {
-        for i in (1..train.len()).rev() {
-            train.swap(i, (rng.next() % (i as u64 + 1)) as usize);
-        }
         let mut sum = 0f64;
         let mut count = 0;
-        for b in train.chunks_exact(batch) {
-            step += 1.0;
-            let done = step / steps;
-            let lr = rate * (0.01 + 0.99 * 0.5 * (1.0 + (std::f32::consts::PI * done).cos())) * (step / 200.0).min(1.0);
-            let mix = mix + (mix_end - mix) * done;
-            merge(&w, &mut merged, &s);
-            sum += std::thread::scope(|t| {
-                let hands: Vec<_> = b.chunks(batch.div_ceil(THREADS)).zip(&mut grads).map(|(rows, g)| {
-                    let (merged, s) = (&merged, &s);
-                    t.spawn(move || {
-                        g.fill(0.0);
-                        learn(rows, merged, Some(g), s, mix, curve)
-                    })
-                }).collect();
-                hands.into_iter().map(|h| h.join().unwrap()).sum::<f64>()
-            });
-            count += b.len();
-            // Reduce, add up the shared rows, then Adam; all by blocks of units in parallel.
-            let (c1, c2) = (1.0 - 0.9f32.powf(step), 1.0 - 0.999f32.powf(step));
-            let scale = 1.0 / b.len() as f32;
-            let size = n.div_ceil(THREADS);
-            let mut total = vec![0f32; 0];
-            std::mem::swap(&mut total, &mut merged);
-            std::thread::scope(|t| {
-                for (k, part) in total.chunks_mut(size).enumerate() {
-                    let grads = &grads;
-                    t.spawn(move || {
-                        let at = k * size;
-                        part.copy_from_slice(&grads[0][at..at + part.len()]);
-                        for g in &grads[1..] {
-                            part.iter_mut().zip(&g[at..]).for_each(|(a, x)| *a += x);
+        for part in 0..parts {
+            if let Some(f) = &taught {
+                load(f, part * each as u64, each, &mut train);
+            }
+            for i in (1..train.len()).rev() {
+                train.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+            }
+            for b in train.chunks_exact(batch) {
+                step += 1.0;
+                let done = step / steps;
+                let lr = rate * (0.01 + 0.99 * 0.5 * (1.0 + (std::f32::consts::PI * done).cos())) * (step / 200.0).min(1.0);
+                let mix = mix + (mix_end - mix) * done;
+                merge(&w, &mut merged, &s);
+                sum += std::thread::scope(|t| {
+                    let hands: Vec<_> = b.chunks(batch.div_ceil(THREADS)).zip(&mut grads).map(|(rows, g)| {
+                        let (merged, s) = (&merged, &s);
+                        t.spawn(move || {
+                            g.fill(0.0);
+                            learn(rows, merged, Some(g), s, mix, curve)
+                        })
+                    }).collect();
+                    hands.into_iter().map(|h| h.join().unwrap()).sum::<f64>()
+                });
+                count += b.len();
+                // Reduce, add up the shared rows, then Adam; all by blocks of units in parallel.
+                let (c1, c2) = (1.0 - 0.9f32.powf(step), 1.0 - 0.999f32.powf(step));
+                let scale = 1.0 / b.len() as f32;
+                let size = n.div_ceil(THREADS);
+                let mut total = vec![0f32; 0];
+                std::mem::swap(&mut total, &mut merged);
+                std::thread::scope(|t| {
+                    for (k, part) in total.chunks_mut(size).enumerate() {
+                        let grads = &grads;
+                        t.spawn(move || {
+                            let at = k * size;
+                            part.copy_from_slice(&grads[0][at..at + part.len()]);
+                            for g in &grads[1..] {
+                                part.iter_mut().zip(&g[at..]).for_each(|(a, x)| *a += x);
+                            }
+                        });
+                    }
+                });
+                {
+                    let (own, rest) = total.split_at_mut(s.shared());
+                    let (size, start) = (PLAIN * s.h, s.shared());
+                    rest[..s.bias() - start].fill(0.0);
+                    for (at, parts) in blocks(s.h) {
+                        for p in parts {
+                            rest[p - start..][..size].iter_mut().zip(&own[at..]).for_each(|(a, x)| *a += x);
                         }
-                    });
-                }
-            });
-            {
-                let (own, rest) = total.split_at_mut(s.shared());
-                let (size, start) = (PLAIN * s.h, s.shared());
-                rest[..s.bias() - start].fill(0.0);
-                for (at, parts) in blocks(s.h) {
-                    for p in parts {
-                        rest[p - start..][..size].iter_mut().zip(&own[at..]).for_each(|(a, x)| *a += x);
                     }
                 }
+                std::thread::scope(|t| {
+                    for (k, (((w, m), v), g)) in w.chunks_mut(size).zip(m.chunks_mut(size)).zip(v.chunks_mut(size)).zip(total.chunks(size)).enumerate() {
+                        t.spawn(move || {
+                            for i in 0..w.len() {
+                                let g = g[i] * scale;
+                                m[i] = 0.9 * m[i] + 0.1 * g;
+                                v[i] = 0.999 * v[i] + 0.001 * g * g;
+                                w[i] = (w[i] - lr * (m[i] / c1) / ((v[i] / c2).sqrt() + 1e-8)).clamp(-limit, limit);
+                            }
+                            let own = shared.saturating_sub(k * size).min(w.len());
+                            w[..own].iter_mut().for_each(|x| *x *= 1.0 - lr * decay);
+                        });
+                    }
+                });
+                std::mem::swap(&mut total, &mut merged);
             }
-            std::thread::scope(|t| {
-                for (k, (((w, m), v), g)) in w.chunks_mut(size).zip(m.chunks_mut(size)).zip(v.chunks_mut(size)).zip(total.chunks(size)).enumerate() {
-                    t.spawn(move || {
-                        for i in 0..w.len() {
-                            let g = g[i] * scale;
-                            m[i] = 0.9 * m[i] + 0.1 * g;
-                            v[i] = 0.999 * v[i] + 0.001 * g * g;
-                            w[i] = (w[i] - lr * (m[i] / c1) / ((v[i] / c2).sqrt() + 1e-8)).clamp(-limit, limit);
-                        }
-                        let own = shared.saturating_sub(k * size).min(w.len());
-                        w[..own].iter_mut().for_each(|x| *x *= 1.0 - lr * decay);
-                    });
-                }
-            });
-            std::mem::swap(&mut total, &mut merged);
         }
         merge(&w, &mut merged, &s);
         // Held out: loss against the training target, and against the results alone.
