@@ -246,6 +246,9 @@ Point a UCI harness at:
 target/release/uci
 ```
 
+It takes the standard options `Hash` (megabytes, 64 by default), `Threads`, `Ponder` and
+`SyzygyPath`, and `BookPath` for a Polyglot book.
+
 Optional weights:
 
 ```text

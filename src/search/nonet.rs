@@ -400,11 +400,7 @@ fn bits(mut bb: u64) -> impl Iterator<Item = u8> {
 }
 
 impl NoNet {
-    pub(super) fn new() -> NoNet {
-        NoNet::with_table(64)
-    }
-
-    fn with_table(megabytes: usize) -> NoNet {
+    pub(super) fn new(megabytes: usize) -> NoNet {
         let mut logs = [0; 64];
         for (i, l) in logs.iter_mut().enumerate().skip(1) {
             *l = ((i as f64).ln() * 1024.0) as i32;
@@ -1390,7 +1386,7 @@ impl NoNet {
         }
         let mut helpers = std::mem::take(&mut self.helpers);
         while helpers.len() < opts.threads - 1 {
-            helpers.push(NoNet { table: Arc::clone(&self.table), ..NoNet::with_table(1) });
+            helpers.push(NoNet { table: Arc::clone(&self.table), ..NoNet::new(1) });
         }
         helpers.truncate(opts.threads - 1);
         let stop = Arc::new(AtomicBool::new(false));

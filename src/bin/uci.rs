@@ -99,6 +99,9 @@ fn print_result(out: &mut impl Write, r: &SearchResult, pos: &Position) {
     }
 }
 
+const MAX_HASH_MB: usize = 65_536;
+const MAX_THREADS: usize = 256;
+
 // The `abort_ponder!` macro restores the searcher recovered from the ponder thread
 // (`searcher = Some(s)`); at call sites that immediately rebuild the searcher afterwards that store
 // is dead, but it is INTENTIONAL — the restore must happen at the sites that DO reuse it, and a
@@ -140,12 +143,15 @@ fn main() {
     let helper_nnue: Option<Nnue> =
         get("--helper-nnue").map(|p| Nnue::load(&p, allow_unverified).expect("load helper nnue"));
     let syzygy_path = get("--syzygy");
-    let book_path = get("--book");
+    let mut book_path = get("--book");
+    // The options a GUI can set. They outlast `ucinewgame`, as the protocol asks.
+    let mut threads: usize = get("--threads").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let mut hash_mb = 64;
     // pyrrhic's tablebase init is PROCESS-GLOBAL: a second TableBases::new returns
     // AlreadyInitialized. Both binaries rebuild the searcher per search/newgame, so the
     // handle is created once here and shared into every searcher — otherwise only the
     // very first search of the process would see tablebases.
-    let tb_handle: Option<Arc<cvs_bitboard_core::syzygy::Syzygy>> = match &syzygy_path {
+    let mut tb_handle: Option<Arc<cvs_bitboard_core::syzygy::Syzygy>> = match &syzygy_path {
         Some(path) => match cvs_bitboard_core::syzygy::Syzygy::new(path) {
             Ok(tb) => Some(Arc::new(tb)),
             // Never silent: a tablebase path that does not load is a strength bug.
@@ -156,7 +162,7 @@ fn main() {
         },
         None => None,
     };
-    let mk = |base: ValueWeights, rung2: Option<Rung2Weights>| {
+    let mk = |tb_handle: &Option<Arc<cvs_bitboard_core::syzygy::Syzygy>>, book_path: &Option<String>, hash_mb: usize| {
         let mut searcher = match &nnue {
             Some(n) => Searcher::with_nnue(base, rung2, n.clone()),
             None => Searcher::new(base, rung2),
@@ -164,10 +170,11 @@ fn main() {
         if let Some(n) = &helper_nnue {
             searcher.set_helper_nnue(Some(n.clone()));
         }
-        if let Some(tb) = &tb_handle {
+        searcher.set_hash(hash_mb);
+        if let Some(tb) = tb_handle {
             searcher.tb = Some(tb.clone());
         }
-        if let Some(path) = &book_path {
+        if let Some(path) = book_path {
             if let Ok(b) = cvs_bitboard_core::book::Book::new(path) {
                 searcher.book = Some(Arc::new(std::sync::Mutex::new(b)));
             }
@@ -177,7 +184,7 @@ fn main() {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     let mut pos = Position::from_fen(START_FEN).unwrap();
-    let mut searcher: Option<Searcher> = Some(mk(base, rung2));
+    let mut searcher: Option<Searcher> = Some(mk(&tb_handle, &book_path, hash_mb));
     let mut ponder: Option<Ponder> = None;
 
     // Abort an in-flight ponder without printing (position/newgame/quit while
@@ -203,6 +210,8 @@ fn main() {
             Some("uci") => {
                 let _ = writeln!(out, "id name CVS Bitboard Core");
                 let _ = writeln!(out, "id author Chess Vision Studio (MIT)");
+                let _ = writeln!(out, "option name Hash type spin default 64 min 1 max {MAX_HASH_MB}");
+                let _ = writeln!(out, "option name Threads type spin default {threads} min 1 max {MAX_THREADS}");
                 let _ = writeln!(out, "option name Ponder type check default false");
                 let _ = writeln!(out, "option name SyzygyPath type string default <empty>");
                 let _ = writeln!(out, "option name BookPath type string default <empty>");
@@ -221,19 +230,34 @@ fn main() {
                     let name = rest[1..name_idx].join(" ");
                     if name_idx < rest.len() {
                         let value = rest[name_idx + 1..].join(" ");
-                        if name == "SyzygyPath" {
+                        // Option names are not case sensitive.
+                        if name.eq_ignore_ascii_case("Hash") {
+                            if let Ok(n) = value.parse::<usize>() {
+                                hash_mb = n.clamp(1, MAX_HASH_MB);
+                                abort_ponder!();
+                                if let Some(s) = &mut searcher {
+                                    s.set_hash(hash_mb);
+                                }
+                            }
+                        } else if name.eq_ignore_ascii_case("Threads") {
+                            if let Ok(n) = value.parse::<usize>() {
+                                threads = n.clamp(1, MAX_THREADS);
+                            }
+                        } else if name.eq_ignore_ascii_case("SyzygyPath") {
                             if !value.is_empty() && value != "<empty>" {
                                 if let Ok(tb) = cvs_bitboard_core::syzygy::Syzygy::new(&value) {
+                                    tb_handle = Some(Arc::new(tb));
                                     if let Some(s) = &mut searcher {
-                                        s.tb = Some(Arc::new(tb));
+                                        s.tb = tb_handle.clone();
                                     }
                                 }
                             }
-                        } else if name == "BookPath" && !value.is_empty() && value != "<empty>" {
+                        } else if name.eq_ignore_ascii_case("BookPath") && !value.is_empty() && value != "<empty>" {
                             if let Ok(b) = cvs_bitboard_core::book::Book::new(&value) {
                                 if let Some(s) = &mut searcher {
                                     s.book = Some(Arc::new(std::sync::Mutex::new(b)));
                                 }
+                                book_path = Some(value);
                             }
                         }
                     }
@@ -241,7 +265,7 @@ fn main() {
             }
             Some("ucinewgame") => {
                 abort_ponder!();
-                searcher = Some(mk(base, rung2));
+                searcher = Some(mk(&tb_handle, &book_path, hash_mb));
                 pos = Position::from_fen(START_FEN).unwrap();
             }
             Some("position") => {
@@ -364,7 +388,7 @@ fn main() {
                     } else {
                         soft
                     },
-                    threads: get("--threads").and_then(|s| s.parse().ok()).unwrap_or(1),
+                    threads,
                     ..Default::default()
                 }
                 .with_cli_flags(&args);

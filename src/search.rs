@@ -245,6 +245,8 @@ pub struct Searcher {
     max_nodes: Option<u64>,
     /// The no-net search and its tables, made on first use.
     nonet: Option<Box<nonet::NoNet>>,
+    /// Megabytes of the no-net search's hash table.
+    hash_mb: usize,
 }
 
 impl Searcher {
@@ -288,6 +290,7 @@ impl Searcher {
             abort_reason: None,
             max_nodes: None,
             nonet: None,
+            hash_mb: 64,
         }
     }
 
@@ -297,6 +300,12 @@ impl Searcher {
         let mut s = Searcher::new(weights, rung2);
         s.nnue = Some(nnue);
         s
+    }
+
+    /// Size of the no-net search's hash table, in megabytes. Starts an empty one.
+    pub fn set_hash(&mut self, megabytes: usize) {
+        self.hash_mb = megabytes.max(1);
+        self.nonet = None;
     }
 
     /// Configure an alternate helper-only NNUE for heterogeneous SMP.
@@ -454,7 +463,7 @@ impl Searcher {
         }
 
         if self.uses_nonet(&opts) {
-            let nonet = self.nonet.get_or_insert_with(|| Box::new(nonet::NoNet::new()));
+            let nonet = self.nonet.get_or_insert_with(|| Box::new(nonet::NoNet::new(self.hash_mb)));
             let tb = if opts.syzygy { self.tb.clone() } else { None };
             nonet.set_limits(self.root_scope, tb, self.stop.clone());
             return nonet.search(pos, opts);
