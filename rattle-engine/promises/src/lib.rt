@@ -1,0 +1,39 @@
+//! Two things that the engine promises, whatever its search does. The build fails unless both are proved.
+
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? as item_at };
+
+/// How long to think, in milliseconds. It never plans to use more than half of what is left on the clock.
+#[total]
+pub fn budget(left: u64, bonus: u64, turns: u64) -> (u64, u64)
+    requires { left < 2 ^ 41 × bonus < 2 ^ 41 × 0 < turns }
+    ensures in_time { result.1 ≤ max 1 (left / 2) }
+    ensures in_order { result.0 ≤ result.1 }
+    ensures thinks { 0 < result.1 }
+{
+    let half = if left < 2 { 1 } else { left / 2 };
+    let share = left / turns + bonus * 3 / 4;
+    let third = left / 3;
+    let eager = if share > third { third } else { share };
+    let eager = if eager == 0 { 1 } else { eager };
+    let most = left * 2 / 5;
+    let wanted = if eager * 5 > most { most } else { eager * 5 };
+    let hard = if wanted > half { half } else if wanted == 0 { 1 } else { wanted };
+    let soft = if eager > hard { hard } else { eager };
+    (soft, hard)
+}
+
+/// The move to play: the search's choice if the rules allow it, or else the first that they do.
+#[total]
+pub fn allowed(legal: &[u16], wanted: u16) -> Option<u16>
+    ensures is_legal { (m : ℕ) → result ≡ Some m → specs.Among m legal.now }
+    ensures plays { result ≡ None → legal.now ≡ [] }
+{
+    for &m in legal {
+        if m == wanted {
+            return Some(m);
+        }
+    }
+    if legal.len() > 0 { Some(legal[0]) } else { None }
+}
