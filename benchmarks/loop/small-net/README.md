@@ -34,9 +34,27 @@ Notes on these numbers:
 - Earlier runs measured the engine without the net at 44 to 46% against Stockfish 3190. Here it scored
   53.5% of only 200 games. Chance, other openings and a different cloud machine could all play a
   part, so compare the two 3190 rows with each other, not with the older results.
-- Stockfish 16 used its defaults: one thread, 16 MB hash. The engine's table is 64 MB. Newer Stockfish
-  versions are stronger than 16.
+- **The Stockfish 16 in this table was Ubuntu's package, which is built for SSE2 only.** On this machine
+  it searches about 30% slower than a build for the processor, so the clock results against it
+  flatter the engine. It also used its default 16 MB hash against the engine's 64 MB. See below.
 - Four games ran at once on a 4-thread cloud machine.
+
+## Against Stockfish built for the machine
+
+Played afterwards with the same engine, on sealed openings that the matches above did not use.
+Both Stockfish versions were built from source for this processor, with one thread and 64 MB of
+hash, the same as the engine.
+
+| Opponent | Limit | Games | W-L-D | Score | Elo |
+|---|---|---:|---:|---:|---:|
+| Full Stockfish 16 | 10+0.1 | 300 | 15-202-83 | 18.8% | -254 ± 38 |
+| Full Stockfish 17 | 10+0.1 | 200 | 7-149-44 | 14.5% | -308 ± 52 |
+
+These are the numbers to compare later versions with.
+
+In 90 of the first 100 losses to Stockfish 16, the engine was already 1.5 pawns behind (by
+Stockfish's judgment at 60,000 nodes) with 18 or more pieces on the board. Only 14 of them got there through one
+mistake of more than a pawn.
 
 ## How it was trained
 
