@@ -43,7 +43,68 @@ pub fn output(pieces: u32) -> usize {
 /// An empty square in `Position::squares`.
 const EMPTY: u8 = 255;
 
+/// What stands on each square, as in `Position::squares`, with its state from bit 4 up.
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Board([u8; 64]);
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+impl Board {
+    #[inline(always)]
+    fn mark(self, attacked: u64, defended: u64) -> Board {
+        use std::arch::x86_64::*;
+        // SAFETY: the instructions are there by the condition above, and a `Board` is 64 aligned
+        // bytes.
+        unsafe {
+            let x = _mm512_load_si512(self.0.as_ptr().cast());
+            let x = _mm512_or_si512(x, _mm512_maskz_set1_epi8(attacked, 1 << 4));
+            let x = _mm512_or_si512(x, _mm512_maskz_set1_epi8(defended, 1 << 5));
+            let mut out = self;
+            _mm512_store_si512(out.0.as_mut_ptr().cast(), x);
+            out
+        }
+    }
+
+    /// The squares where two boards differ.
+    #[inline(always)]
+    fn differ(&self, other: &Board) -> u64 {
+        use std::arch::x86_64::*;
+        // SAFETY: as in `mark`.
+        unsafe {
+            let load = |b: &Board| _mm512_load_si512(b.0.as_ptr().cast());
+            _mm512_cmpneq_epi8_mask(load(self), load(other))
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512bw")))]
+impl Board {
+    #[inline(always)]
+    fn mark(mut self, attacked: u64, defended: u64) -> Board {
+        for (i, x) in self.0.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let eight = |set: u64| SPREAD[(set >> (8 * i)) as usize & 255];
+            let states = eight(attacked) << 4 | eight(defended) << 5;
+            *x = (u64::from_le_bytes(*x) | states).to_le_bytes();
+        }
+        self
+    }
+
+    /// The squares where two boards differ.
+    #[inline(always)]
+    fn differ(&self, other: &Board) -> u64 {
+        let eights = self.0.as_chunks::<8>().0.iter().zip(other.0.as_chunks::<8>().0);
+        eights.enumerate().fold(0, |all, (i, (a, b))| {
+            let x = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
+            // The top bit of each byte that is not zero, then the eight of them side by side.
+            const LOW: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+            let some = ((x & LOW) + LOW | x) & !LOW;
+            all | ((some >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i)
+        })
+    }
+}
+
 /// Each bit of a byte as the lowest bit of a byte of its own.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512bw")))]
 static SPREAD: [u64; 256] = {
     let mut table = [0; 256];
     let mut i = 0;
@@ -67,8 +128,6 @@ pub static NET: LazyLock<Net> =
 
 pub struct Net {
     hidden: usize,
-    /// The output is added to the handcrafted evaluation, and does not stand alone.
-    pub adds: bool,
     /// [set][attacked, defended][own or enemy piece, 12][square][unit]
     input: Vec<Lane>,
     input_bias: Vec<Lane>,
@@ -78,7 +137,7 @@ pub struct Net {
 }
 
 impl Net {
-    /// Little-endian: hidden size (u32), `adds` (u32), then the four tables above.
+    /// Little-endian: hidden size (u32), a zero (u32), then the four tables above.
     pub fn parse(raw: &[u8]) -> Option<Net> {
         let hidden = u32::from_le_bytes(raw.get(..4)?.try_into().ok()?) as usize;
         let counts = [SETS * INPUTS * hidden, hidden, OUTPUTS * 2 * hidden];
@@ -98,7 +157,6 @@ impl Net {
         };
         Some(Net {
             hidden,
-            adds: raw[4] != 0,
             input: take(counts[0]),
             input_bias: take(counts[1]),
             output: take(counts[2]),
@@ -117,7 +175,7 @@ pub struct Views {
     /// Side, king set and mirroring of each view. The first `ZONES` views are one of each.
     zone: Vec<usize>,
     /// As in `Position`, with the state of each piece from bit 4 up.
-    squares: Vec<[u8; 64]>,
+    squares: Vec<Board>,
     sums: Vec<Lane>,
 }
 
@@ -129,7 +187,7 @@ impl Views {
         let n = ZONES + 2 * (depth + 1);
         Views {
             zone: (0..n).map(|i| if i < ZONES { i } else { usize::MAX }).collect(),
-            squares: vec![[EMPTY; 64]; n],
+            squares: vec![Board([EMPTY; 64]); n],
             sums: net.input_bias.repeat(n),
         }
     }
@@ -139,15 +197,9 @@ impl Views {
     pub fn evaluate(&mut self, net: &Net, pos: &Position, reach: [u64; 2], ply: usize) -> i32 {
         let h = net.hidden / LANES;
         // What stands on each square, and its state from bit 4 up.
-        let mut now = [EMPTY; 64];
         let attacked = pos.occ[0] & reach[1] | pos.occ[1] & reach[0];
         let defended = pos.occ[0] & reach[0] | pos.occ[1] & reach[1];
-        for (i, (to, from)) in now.chunks_exact_mut(8).zip(pos.squares().chunks_exact(8)).enumerate() {
-            let eight = |set: u64| SPREAD[(set >> (8 * i)) as usize & 255];
-            let states = eight(attacked) << 4 | eight(defended) << 5;
-            let eight = u64::from_le_bytes(from.try_into().unwrap()) | states;
-            to.copy_from_slice(&eight.to_le_bytes());
-        }
+        let now = Board(*pos.squares()).mark(attacked, defended);
         let at = |ply: usize, side: usize| ZONES + 2 * ply + side;
         for side in 0..2 {
             let flip = 56 * side;
@@ -155,9 +207,7 @@ impl Views {
             let (set, mirror) = view(king);
             let zone = (side * SETS + set) * 2 + usize::from(mirror != 0);
             let to = at(ply, side);
-            let differ = |i: usize| -> u32 {
-                self.squares[i].iter().zip(&now).map(|(a, b)| u8::from(a != b)).sum::<u8>() as u32
-            };
+            let differ = |i: usize| self.squares[i].differ(&now).count_ones();
             let (mut from, mut least) = (zone, u32::MAX);
             for i in [at(ply.saturating_sub(1), side), to, at(ply.saturating_sub(2), side)] {
                 if self.zone[i] == zone {
@@ -175,21 +225,17 @@ impl Views {
             // Rows to add and to take away: at most every piece before and after.
             let (mut rows, mut n) = ([[0usize; 32]; 2], [0usize; 2]);
             let old = self.squares[from];
-            for i in 0..8 {
-                let eight = |x: &[u8; 64]| u64::from_le_bytes(x[i * 8..][..8].try_into().unwrap());
-                let mut changed = eight(&old) ^ eight(&now);
-                while changed != 0 {
-                    let byte = changed.trailing_zeros() as usize / 8;
-                    changed &= !(0xFF << (8 * byte));
-                    let sq = i * 8 + byte;
-                    for (list, x) in [now[sq], old[sq]].into_iter().enumerate() {
-                        if x != EMPTY {
-                            let x = x as usize;
-                            let plane = (x >> 3 & 1 ^ side) * 6 + (x & 7);
-                            let row = (x / 16 * 12 + plane) * 64 + (sq ^ flip ^ mirror);
-                            rows[list][n[list] & 31] = row * h;
-                            n[list] += 1;
-                        }
+            let mut changed = old.differ(&now);
+            while changed != 0 {
+                let sq = changed.trailing_zeros() as usize;
+                changed &= changed - 1;
+                for (list, x) in [now.0[sq], old.0[sq]].into_iter().enumerate() {
+                    if x != EMPTY {
+                        let x = x as usize;
+                        let plane = (x >> 3 & 1 ^ side) * 6 + (x & 7);
+                        let row = (x / 16 * 12 + plane) * 64 + (sq ^ flip ^ mirror);
+                        rows[list][n[list] & 31] = row * h;
+                        n[list] += 1;
                     }
                 }
             }

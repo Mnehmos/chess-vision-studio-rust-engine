@@ -1,8 +1,8 @@
 # Training the small net
 
-`netfit` trains the net in `src/eval/net.bin`, which the no-net search (`src/search/nonet.rs`)
-adds to its handcrafted evaluation (`src/eval/terms-net.bin`). It learns only from this engine's own games. `--no-small-net`
-turns the net off and leaves the no-net engine as it was.
+`netfit` trains the net in `src/eval/net.bin`, which is the whole evaluation of the search in
+`src/search/nonet.rs`. It learns only from this engine's own games. `--no-small-net` turns the net
+off and brings back the handcrafted evaluation.
 
 One turn of the loop, on 4 threads:
 
@@ -11,9 +11,9 @@ One turn of the loop, on 4 threads:
 cargo build --release --bin selfplay
 target/release/selfplay --games 4000 --nodes 700 --log-moves --threads 4 --seed 1 --out games-1.jsonl
 
-# 2. A net on all the games so far, a few minutes.
+# 2. A net on all the games so far. Hours for 100 million positions, minutes for a few.
 cd fit/netfit && cargo build --release
-target/release/netfit new.net --hidden 128 --base 1 --epochs 4 --mix 0 --mix-end 0.3 games-*.jsonl
+target/release/netfit new.net --hidden 256 --epochs 4 --batch 65536 --mix 0 --mix-end 0.3 games-*.jsonl
 
 # 3. Build it in, and play it against the previous engine before keeping it.
 cp new.net ../../src/eval/net.bin
@@ -28,9 +28,9 @@ it after any change to `src/eval/net.rs`: it should match what training printed 
 
 What the options do:
 
-- `--base 1`: learn a correction to the handcrafted evaluation, not a whole evaluation.
+- `--batch 65536`: about twice as fast as the usual 16384, and what we use.
 - `--mix 0 --mix-end 0.3`: learn from the search's scores first and phase in the game's result.
-- `--hidden`: 128 units. The engine reads the size from the file.
+- `--hidden`: 256 units. 384 were at least 4% slower and 512 about 19%. The engine reads the size from the file.
 - `--from OUT.net.raw`: go on from an earlier net.
 - `--decay`: shrink what each input weight does not share with the other king zones and piece states.
 - `--rows FILE --soft 0.7`: learn from other nets as well, as below.
@@ -41,7 +41,7 @@ A net also learns from better but slower nets. Their mean answer becomes part of
 
 ```bash
 target/release/netfit teach taught.rows A.net,B.net games-*.jsonl
-target/release/netfit new.net --hidden 128 --base 1 --epochs 4 --rows taught.rows --soft 0.7 games-*.jsonl
+target/release/netfit new.net --hidden 256 --epochs 4 --batch 65536 --rows taught.rows --soft 0.7 games-*.jsonl
 ```
 
 The rows take about 80 bytes a position of disk and memory. The games are still named in the second

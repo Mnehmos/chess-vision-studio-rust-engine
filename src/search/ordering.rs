@@ -457,7 +457,7 @@ impl Searcher {
         }
         let mut s = self.history[Self::history_idx(side, *m)] + self.lane_bonus(pos, *m, ply);
         if let (Some(prior), Some((_, mp))) = (&ctx.prior, pos.piece_at(m.from)) {
-            s += prior.score(pos, mp, *m) * PRIOR_WEIGHT / 1024;
+            s += prior.score(mp, *m) * PRIOR_WEIGHT / 1024;
         }
         // Root safe-quiet boost (--rootsafequiet): targets the measured #1 weakness
         // (missed-safe-quiet, 57-58% of POSITIONAL/KING_DEFENSE misses vs SF-d24).

@@ -1,7 +1,8 @@
-//! The search used when no neural net is loaded.
+//! The search used when no net file is loaded. Its evaluation is the small built-in net, or
+//! the handcrafted one with `--no-small-net`.
 //!
-//! It is separate from the net's search because the two need opposite things: the
-//! handcrafted evaluation is cheap, so this one relies on a selective tree, tables that
+//! It is separate from the search of the large nets because the two need opposite things:
+//! these evaluations are cheap, so this one relies on a selective tree, tables that
 //! remember what worked across the whole game, and corrections to the evaluation learned
 //! from its own results while it plays.
 use super::{SearchIteration, SearchOptions, SearchResult, SearchResultSource, SearchTermination};
@@ -273,6 +274,9 @@ struct QuietContext {
     /// Squares attacked by a less valuable enemy piece, per own piece.
     lesser: [u64; 6],
     pawn_slot: usize,
+    /// Where the rows of `Tables::follow` for the moves 1, 2 and 4 plies ago start, or
+    /// `usize::MAX`.
+    follow: [usize; 3],
 }
 
 impl Picker {
@@ -475,14 +479,10 @@ impl NoNet {
     // ── evaluation ───────────────────────────────────────────────────────────
 
     fn evaluate(&mut self, pos: &Position, ply: usize) -> i32 {
-        let own = |white: i32| if pos.stm == Color::White { white } else { -white };
         let v = match &mut self.views {
-            None => own(self.evaluator.white(pos)),
-            Some(views) if NET.adds => {
-                let v = own(self.evaluator.white_for_net(pos));
-                v + views.evaluate(&NET, pos, self.evaluator.reach, ply)
-            }
             Some(views) => views.evaluate(&NET, pos, terms::reach(pos), ply),
+            None if pos.stm == Color::White => self.evaluator.white(pos),
+            None => -self.evaluator.white(pos),
         };
         // Advantages count for more while there is material left to win with.
         let men = |t: usize| (pos.pieces[0][t] | pos.pieces[1][t]).count_ones() as i32;
@@ -541,6 +541,7 @@ impl NoNet {
             threats: pawn | minor | rook | queen | king_attacks(k.trailing_zeros() as u8),
             lesser: [0, pawn, pawn, pawn | minor, pawn | minor | rook, 0],
             pawn_slot: (pos.pawn_key >> 40) as usize & (PAWN_SLOTS - 1),
+            follow: [1, 2, 4].map(|back| self.follow_base(ply, back).unwrap_or(usize::MAX)),
         }
     }
 
@@ -564,9 +565,9 @@ impl NoNet {
         let to = piece * 64 + mv.to as usize;
         let mut h = t.quiet[Self::quiet_slot(cx, mv)] as i32
             + t.pawn[(cx.pawn_slot * 2 + cx.side) * 384 + to] as i32 / 2;
-        for back in [1, 2, 4] {
-            if let Some(base) = self.follow_base(cx.ply, back) {
-                h += t.follow[base + to] as i32 / if back == 4 { 2 } else { 1 };
+        for (base, half) in cx.follow.into_iter().zip([0, 0, 1]) {
+            if base != usize::MAX {
+                h += t.follow[base + to] as i32 / (1 << half);
             }
         }
         h
@@ -576,8 +577,8 @@ impl NoNet {
         let to = piece * 64 + mv.to as usize;
         learn(&mut self.tables.quiet[Self::quiet_slot(cx, mv)], bonus);
         learn(&mut self.tables.pawn[(cx.pawn_slot * 2 + cx.side) * 384 + to], bonus);
-        for back in [1, 2, 4] {
-            if let Some(base) = self.follow_base(cx.ply, back) {
+        for base in cx.follow {
+            if base != usize::MAX {
                 learn(&mut self.tables.follow[base + to], bonus);
             }
         }
@@ -641,10 +642,7 @@ impl NoNet {
 
     fn score_quiets(&self, pos: &Position, cx: &QuietContext, p: &mut Picker) {
         let killer = self.frames[cx.ply + BEFORE].killer;
-        let ksq = pos.king_sq(pos.stm.flip());
-        let (diag, line) = (bishop_attacks(ksq, pos.all), rook_attacks(ksq, pos.all));
-        let prior = super::quiet_prior::PriorCtx::new(pos);
-        let checks = [pawn_attacks(pos.stm.flip(), ksq), knight_attacks(ksq), diag, line, diag | line, 0];
+        let prior = super::quiet_prior::PriorCtx::with_attacks(pos, cx.threats, cx.lesser);
         for i in 0..p.list.len() {
             let mv = p.list.get(i);
             let piece = mover(pos, mv);
@@ -653,10 +651,10 @@ impl NoNet {
             if killer == Some(mv) {
                 s += 16_000;
             }
-            if checks[piece] & to != 0 && see_ge(pos, mv, -75) {
+            if prior.checks[piece] & to != 0 && see_ge(pos, mv, -75) {
                 s += 8000;
             }
-            s += prior.score(pos, Piece::ALL[piece], mv);
+            s += prior.score(Piece::ALL[piece], mv);
             // Save a piece that a cheaper one attacks, and do not walk into such an attack.
             const RISK: [i32; 6] = [0, 7000, 7000, 11_000, 16_000, 0];
             if cx.lesser[piece] & from != 0 {
@@ -1418,7 +1416,6 @@ impl NoNet {
         self.max_nodes = opts.max_nodes.unwrap_or(u64::MAX);
         if opts.small_net != self.views.is_some() {
             self.views = opts.small_net.then(|| Views::new(&NET, MAX_PLY));
-            self.evaluator = Evaluator::default();
         }
         self.aborted = None;
         self.tel = Telemetry::default();
