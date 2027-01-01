@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_binary(
+    name = "diamondback",
+    const_eval = True,
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "//promises",
+        "@rattle//library/std",
+    ],
+)
