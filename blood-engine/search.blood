@@ -1,0 +1,680 @@
+// Alpha-beta search: principal variation search with iterative deepening, run on every thread.
+namespace sanguine
+
+pub const MATE: i32 = 32000
+pub const MATE_IN_MAX: i32 = 31700
+pub const INF: i32 = 32500
+pub const NO_EVAL: i32 = 32600
+const MAX_PLY: u64 = 200
+
+@derive(Copy)
+pub struct Limits {
+    depth: u64
+    /// Node cap over this thread, 0 for none.
+    nodes: u64
+    /// Clock readings in nanoseconds: when to stop starting iterations, and when to quit. 0: no clock.
+    start: u64
+    soft: u64
+    hard: u64
+    /// Wait for `stop` before answering.
+    infinite: bool
+}
+
+/// One search order for a worker. `id` grows by one each time; 0 tells the worker to leave.
+pub struct Job {
+    id: u64
+    root: Position
+    /// Keys of earlier positions since the last irreversible move.
+    past: Vec<u64>
+    limits: Limits
+    /// Forget everything learned in the last game first.
+    fresh: bool
+}
+
+/// What the reader thread and the workers share.
+pub struct Control {
+    /// Searches with an id up to this one must stop.
+    stop_id: std.sync.Atomic<u64>
+    nodes: Vec<std.sync.Atomic<u64>>
+}
+
+@derive(Copy)
+priv struct Frame {
+    eval: i32
+    mv: u16
+    /// Row of the move played here in the continuation history.
+    cont: u64
+    killer: u16
+    excluded: u16
+    cutoffs: u32
+}
+
+const CORR: u64 = 16384
+
+pub struct Search {
+    id: u64
+    worker: u64
+    limits: Limits
+    nodes: u64
+    stopped: bool
+    age: u64
+    sel: u64
+    keys: Vec<u64>
+    frames: Vec<Frame>
+    /// Quiet moves by side, from and to.
+    quiet_hist: Vec<i16>
+    /// Captures by piece, target and victim.
+    noisy_hist: Vec<i16>
+    /// Quiet moves by the previous piece and target, then own piece and target.
+    cont_hist: Vec<i16>
+    /// How far the evaluation has been off, by pawn structure and by each side's pieces.
+    corr: Vec<i16>
+    pv: Vec<u16>
+    pv_len: Vec<u64>
+    root_nodes: Vec<u64>
+    best: u16
+    score: i32
+}
+
+pub fn Search.new(worker: u64) -> Search {
+    Search {
+        id: 0, worker
+        limits: Limits { depth: 0, nodes: 0, start: 0, soft: 0, hard: 0, infinite: false }
+        nodes: 0, stopped: false, age: 0, sel: 0, keys: []
+        frames: Vec.filled(MAX_PLY + 12, Frame { eval: 0, mv: 0, cont: 0, killer: 0, excluded: 0, cutoffs: 0 })
+        quiet_hist: Vec.filled(8192, 0)
+        noisy_hist: Vec.filled(12 * 64 * 6, 0)
+        cont_hist: Vec.filled(768 * 768, 0)
+        corr: Vec.filled(CORR * 6, 0)
+        pv: Vec.filled((MAX_PLY + 2) * (MAX_PLY + 2), 0)
+        pv_len: Vec.filled(MAX_PLY + 2, 0)
+        root_nodes: Vec.filled(4096, 0)
+        best: 0, score: 0
+    }
+}
+
+pub fn Search.forget(mut s: Search) {
+    for x in mut s.quiet_hist { x = 0 }
+    for x in mut s.noisy_hist { x = 0 }
+    for x in mut s.cont_hist { x = 0 }
+    for x in mut s.corr { x = 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn nudge(mut h: i16, by: i32) {
+    let v = h.to_i32()
+    h = (v + by - v * by.abs() / 16384).to_i16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn to_table(score: i32, ply: u64) -> i32 {
+    if score >= MATE_IN_MAX { score + ply.to_i32() } else { if score <= -MATE_IN_MAX { score - ply.to_i32() } else { score } }
+}
+@inline(always)
+@overflow(wrap)
+priv fn from_table(score: i32, ply: u64) -> i32 {
+    if score >= MATE_IN_MAX { score - ply.to_i32() } else { if score <= -MATE_IN_MAX { score + ply.to_i32() } else { score } }
+}
+
+@overflow(wrap)
+priv fn Search.corrected(s: Search, p: Position, raw: i32) -> i32 {
+    let c = p.stm * CORR
+    let sum = s.corr[c + (p.pawn_key & (CORR - 1))].to_i32() * 2
+        + s.corr[CORR * 2 + c + (p.piece_key[0] & (CORR - 1))].to_i32()
+        + s.corr[CORR * 4 + c + (p.piece_key[1] & (CORR - 1))].to_i32()
+    let v = raw + sum / 900
+    if v > 20000 { 20000 } else { if v < -20000 { -20000 } else { v } }
+}
+
+@overflow(wrap)
+priv fn Search.learn_correction(mut s: Search, p: Position, diff: i32, depth: i32) {
+    let c = p.stm * CORR
+    let d = if depth > 15 { 15 } else { depth }
+    let by = diff * d * 12
+    by = if by > 4000 { 4000 } else { if by < -4000 { -4000 } else { by } }
+    nudge(mut s.corr[c + (p.pawn_key & (CORR - 1))], by)
+    nudge(mut s.corr[CORR * 2 + c + (p.piece_key[0] & (CORR - 1))], by)
+    nudge(mut s.corr[CORR * 4 + c + (p.piece_key[1] & (CORR - 1))], by)
+}
+
+@overflow(wrap)
+priv fn Search.is_draw(s: Search, p: Position) -> bool {
+    if p.rule50 >= 100 || p.dead_draw() { return true }
+    // `keys` ends with this position's own key.
+    let n = s.keys.len()
+    let back: u64 = 4
+    while back <= p.rule50.to_u64() && back < n {
+        if s.keys[n - 1 - back] == p.key { return true }
+        back += 2
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quiet_at(p: Position, m: u16) -> u64 { p.stm << 12 | (m.to_u64() & 4095) }
+@inline(always)
+@overflow(wrap)
+priv fn piece_to(p: Position, m: u16) -> u64 { p.board[mv_from(m)].to_u64() * 64 + mv_to(m) }
+@inline(always)
+@overflow(wrap)
+priv fn noisy_at(p: Position, m: u16) -> u64 {
+    let v = p.board[mv_to(m)].to_u64()
+    piece_to(p, m) * 6 + (if v < 12 { v % 6 } else { 0 })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Search.quiet_score(s: Search, p: Position, ply: u64, m: u16) -> i32 {
+    let pt = piece_to(p, m)
+    s.quiet_hist[quiet_at(p, m)].to_i32()
+        + s.cont_hist[s.frames[ply + 3].cont * 768 + pt].to_i32()
+        + s.cont_hist[s.frames[ply + 2].cont * 768 + pt].to_i32()
+        + s.cont_hist[s.frames[ply].cont * 768 + pt].to_i32() / 2
+}
+
+const VICTIM: [i32; 6] = [100, 320, 330, 500, 950, 0]
+const GOOD_NOISY: i32 = 1000000
+const BAD_NOISY: i32 = -1000000
+
+/// Ordering scores: table move, good captures, killer, quiets by history, losing captures.
+@overflow(wrap)
+priv fn Search.order(s: Search, p: Position, t: Tables, mut l: MoveList, ply: u64, first: u16) {
+    let killer = s.frames[ply + 4].killer
+    for i in 0..l.n {
+        let m = l.moves[i & 255]
+        let v: i32 = 0
+        if m == first {
+            v = 100000000
+        } else {
+            if is_capture(m) || is_promo(m) {
+                let c = p.board[mv_to(m)].to_u64()
+                v = (if c < 12 { VICTIM[c % 6] } else { 100 }) * 16 + s.noisy_hist[noisy_at(p, m)].to_i32() / 4
+                if is_promo(m) { v += if promo_piece(m) == QUEEN { 15000 } else { -40000 } }
+                v += if see_at_least(p, t, m, -20) { GOOD_NOISY } else { BAD_NOISY }
+            } else {
+                v = s.quiet_score(p, ply, m)
+                if m == killer { v += 40000 }
+            }
+        }
+        l.scores[i & 255] = v
+    }
+}
+
+/// Moves the best remaining entry to place `i`.
+@inline(always)
+@overflow(wrap)
+priv fn MoveList.pick(mut l: MoveList, i: u64) -> u16 {
+    let b = i
+    for j in i + 1..l.n {
+        if l.scores[j & 255] > l.scores[b & 255] { b = j }
+    }
+    let m = l.moves[b & 255]
+    let v = l.scores[b & 255]
+    l.moves[b & 255] = l.moves[i & 255]
+    l.scores[b & 255] = l.scores[i & 255]
+    l.moves[i & 255] = m
+    l.scores[i & 255] = v
+    m
+}
+
+priv fn Search.check_stop(mut s: Search, ctl: Control) needs { std.sys.Clock } {
+    ctl.nodes[s.worker].store(s.nodes, .Relaxed)
+    if ctl.stop_id.load(.Relaxed) >= s.id { s.stopped = true }
+    if s.limits.hard != 0 && std.sys.Clock.now() >= s.limits.hard { s.stopped = true }
+}
+
+@overflow(wrap)
+priv fn Search.quiesce(mut s: Search, p: Position, t: Tables, h: Tt, ctl: Control, alpha_in: i32, beta: i32, ply: u64) -> i32 needs { std.sys.Clock } {
+    let alpha = alpha_in
+    s.nodes += 1
+    if s.nodes & 1023 == 0 { s.check_stop(ctl) }
+    if s.limits.nodes != 0 && s.nodes >= s.limits.nodes { s.stopped = true }
+    if s.stopped { return 0 }
+    if s.is_draw(p) { return 0 }
+    if ply >= MAX_PLY { return evaluate(p, t) }
+    if ply > s.sel { s.sel = ply }
+
+    let hit = h.probe(p.key)
+    let pv = beta - alpha > 1
+    if hit.found && !pv {
+        let v = from_table(hit.score, ply)
+        if hit.bound == BOUND_EXACT || (hit.bound == BOUND_LOWER && v >= beta) || (hit.bound == BOUND_UPPER && v <= alpha) { return v }
+    }
+
+    let in_check = p.checkers != 0
+    let best: i32 = -INF
+    let raw: i32 = NO_EVAL
+    let stand: i32 = -INF
+    if !in_check {
+        raw = if hit.found && hit.eval != NO_EVAL { hit.eval } else { evaluate(p, t) }
+        stand = s.corrected(p, raw)
+        if hit.found {
+            let v = from_table(hit.score, ply)
+            if hit.bound == BOUND_EXACT || (hit.bound == BOUND_LOWER && v > stand) || (hit.bound == BOUND_UPPER && v < stand) { stand = v }
+        }
+        if stand >= beta {
+            if !hit.found { h.store(p.key, 0, to_table(stand, ply), raw, 0, BOUND_LOWER, false, s.age) }
+            return stand
+        }
+        if stand > alpha { alpha = stand }
+        best = stand
+    }
+
+    let l = MoveList.new()
+    p.generate(t, mut l, in_check)
+    if l.n == 0 && in_check { return -MATE + ply.to_i32() }
+    s.order(p, t, mut l, ply, hit.mv)
+    let best_mv: u16 = 0
+    for i in 0..l.n {
+        let m = l.pick(i)
+        if best > -MATE_IN_MAX {
+            if l.scores[i & 255] < BAD_NOISY / 2 { break }
+            if !in_check && !is_promo(m) {
+                let c = p.board[mv_to(m)].to_u64()
+                let gain = stand + 150 + (if c < 12 { VICTIM[c % 6] } else { 100 })
+                if gain <= alpha {
+                    if gain > best { best = gain }
+                    continue
+                }
+            }
+            if in_check && i > 2 && !is_capture(m) { continue }
+        }
+        let q = p.after(t, m)
+        s.frames[ply + 4].mv = m
+        s.frames[ply + 4].cont = piece_to(p, m)
+        s.keys.push(q.key)
+        let v = -s.quiesce(q, t, h, ctl, -beta, -alpha, ply + 1)
+        let _ = s.keys.pop() ?? 0
+        if s.stopped { return 0 }
+        if v > best {
+            best = v
+            if v > alpha {
+                alpha = v
+                best_mv = m
+                if v >= beta { break }
+            }
+        }
+    }
+    h.store(p.key, best_mv, to_table(best, ply), raw, 0, if best >= beta { BOUND_LOWER } else { BOUND_UPPER }, false, s.age)
+    best
+}
+
+@overflow(wrap)
+priv fn Search.alpha_beta(mut s: Search, p: Position, t: Tables, h: Tt, ctl: Control, alpha_in: i32, beta_in: i32, depth_in: i32, ply: u64, cut: bool) -> i32 needs { std.sys.Clock } {
+    let alpha = alpha_in
+    let beta = beta_in
+    let depth = depth_in
+    let pv = beta - alpha > 1
+    let root = ply == 0
+    s.pv_len[ply] = 0
+    let in_check = p.checkers != 0
+    if depth <= 0 { return s.quiesce(p, t, h, ctl, alpha, beta, ply) }
+    s.nodes += 1
+    if s.nodes & 1023 == 0 { s.check_stop(ctl) }
+    if s.limits.nodes != 0 && s.nodes >= s.limits.nodes { s.stopped = true }
+    if s.stopped { return 0 }
+    if ply > s.sel { s.sel = ply }
+    if !root {
+        if s.is_draw(p) { return 0 }
+        if ply >= MAX_PLY { return evaluate(p, t) }
+        let worst = -MATE + ply.to_i32()
+        if alpha < worst { alpha = worst }
+        if beta > -worst - 1 { beta = -worst - 1 }
+        if alpha >= beta { return alpha }
+    }
+
+    let fr = ply + 4
+    let excluded = s.frames[fr].excluded
+    let hit = h.probe(p.key)
+    if excluded != 0 { hit.found = false }
+    let tt_score = from_table(hit.score, ply)
+    if hit.found && !pv && hit.depth >= depth && p.rule50 < 90 {
+        if hit.bound == BOUND_EXACT || (hit.bound == BOUND_LOWER && tt_score >= beta) || (hit.bound == BOUND_UPPER && tt_score <= alpha) { return tt_score }
+    }
+    let was_pv = pv || (hit.found && hit.pv)
+    let tt_noisy = hit.mv != 0 && (is_capture(hit.mv) || is_promo(hit.mv))
+
+    let raw: i32 = NO_EVAL
+    let ev: i32 = NO_EVAL
+    let guess: i32 = NO_EVAL
+    if !in_check {
+        if excluded != 0 {
+            ev = s.frames[fr].eval
+            raw = ev
+        } else {
+            raw = if hit.found && hit.eval != NO_EVAL { hit.eval } else { evaluate(p, t) }
+            ev = s.corrected(p, raw)
+        }
+        guess = ev
+        if hit.found && (hit.bound == BOUND_EXACT || (hit.bound == BOUND_LOWER && tt_score > ev) || (hit.bound == BOUND_UPPER && tt_score < ev)) { guess = tt_score }
+    }
+    s.frames[fr].eval = ev
+    s.frames[fr + 1].killer = 0
+    s.frames[fr + 2].cutoffs = 0
+    let improving = false
+    if !in_check {
+        let e2 = s.frames[fr - 2].eval
+        let e4 = s.frames[fr - 4].eval
+        improving = if e2 != NO_EVAL { ev > e2 } else { e4 != NO_EVAL && ev > e4 }
+    }
+
+    if !pv && !in_check && excluded == 0 {
+        // Far enough ahead that a shallow search would not lose it.
+        if depth <= 8 && guess < MATE_IN_MAX && beta > -MATE_IN_MAX && guess - 75 * (depth - (if improving { 1 } else { 0 })) >= beta { return (guess + beta) / 2 }
+        // Give the opponent a free move; if we still stand well, stop here.
+        if depth >= 3 && guess >= beta && ev >= beta - 20 * depth + 120 && s.frames[fr - 1].mv != 0 && p.has_pieces(p.stm) && beta > -MATE_IN_MAX {
+            let extra = (guess - beta) / 200
+            let r = 4 + depth / 3 + (if extra > 3 { 3 } else { extra })
+            s.frames[fr].mv = 0
+            s.frames[fr].cont = 0
+            let q = p.after_null()
+            s.keys.push(q.key)
+            let v = -s.alpha_beta(q, t, h, ctl, -beta, -beta + 1, depth - r, ply + 1, !cut)
+            let _ = s.keys.pop() ?? 0
+            if s.stopped { return 0 }
+            if v >= beta {
+                if v >= MATE_IN_MAX { v = beta }
+                if depth < 14 { return v }
+                // Deep in the tree, guard against zugzwang with a reduced real search.
+                let keep = s.frames[fr - 1].mv
+                s.frames[fr - 1].mv = 0
+                let check = s.alpha_beta(p, t, h, ctl, beta - 1, beta, depth - r, ply, false)
+                s.frames[fr - 1].mv = keep
+                if s.stopped { return 0 }
+                if check >= beta { return v }
+            }
+        }
+        // A capture that beats beta by a margin at low depth will very likely hold.
+        let high = beta + 180
+        if depth >= 5 && beta < MATE_IN_MAX && beta > -MATE_IN_MAX && !(hit.found && hit.depth >= depth - 3 && tt_score < high) {
+            let c = MoveList.new()
+            p.generate(t, mut c, false)
+            s.order(p, t, mut c, ply, hit.mv)
+            for i in 0..c.n {
+                let m = c.pick(i)
+                if !see_at_least(p, t, m, high - ev) { continue }
+                let q = p.after(t, m)
+                s.frames[fr].mv = m
+                s.frames[fr].cont = piece_to(p, m)
+                s.keys.push(q.key)
+                let v = -s.quiesce(q, t, h, ctl, -high, -high + 1, ply + 1)
+                if v >= high { v = -s.alpha_beta(q, t, h, ctl, -high, -high + 1, depth - 4, ply + 1, !cut) }
+                let _ = s.keys.pop() ?? 0
+                if s.stopped { return 0 }
+                if v >= high {
+                    h.store(p.key, m, to_table(v, ply), raw, depth - 3, BOUND_LOWER, was_pv, s.age)
+                    return v
+                }
+            }
+        }
+    }
+    // No table move: this node is likely cheap to revisit, so look less deep now.
+    if depth >= 4 && hit.mv == 0 && (pv || cut) { depth -= 1 }
+
+    let l = MoveList.new()
+    p.generate(t, mut l, true)
+    if l.n == 0 { return if in_check { -MATE + ply.to_i32() } else { 0 } }
+    s.order(p, t, mut l, ply, hit.mv)
+
+    let best: i32 = -INF
+    let best_mv: u16 = 0
+    let played: u64 = 0
+    let quiets: [u16; 64] = [0; 64]
+    let nq: u64 = 0
+    let noisies: [u16; 32] = [0; 32]
+    let nn: u64 = 0
+    let us = p.stm
+
+    for i in 0..l.n {
+        let m = l.pick(i)
+        if m == excluded { continue }
+        let noisy = is_capture(m) || is_promo(m)
+        let hist: i32 = if noisy { s.noisy_hist[noisy_at(p, m)].to_i32() } else { s.quiet_score(p, ply, m) }
+        played += 1
+        let mi = if played > 63 { 63 } else { played }
+        let red = t.lmr[(if depth > 63 { 63 } else { depth }).to_u64() * 64 + mi]
+
+        if !root && best > -MATE_IN_MAX && p.has_pieces(us) {
+            let ld = depth - red / 1024
+            if ld < 0 { ld = 0 }
+            if !noisy {
+                let many: i32 = (4 + depth * depth) * 3 / (if improving { 2 } else { 4 })
+                if depth <= 8 && played.to_i32() > many { continue }
+                if ld <= 7 && !in_check && ev + 70 + 70 * ld + hist / 160 <= alpha { continue }
+                if ld <= 4 && hist < -4500 * (ld + 1) { continue }
+                if ld <= 8 && !see_at_least(p, t, m, -16 * ld * ld - 10) { continue }
+            } else {
+                if depth <= 7 && !see_at_least(p, t, m, -95 * depth) { continue }
+            }
+        }
+
+        let ext: i32 = 0
+        if !root && m == hit.mv && excluded == 0 && depth >= 7 && hit.found && hit.depth >= depth - 3 && hit.bound & BOUND_LOWER != 0 && tt_score.abs() < MATE_IN_MAX && ply < MAX_PLY / 2 {
+            // Is the table move the only good one? Then look at it deeper.
+            let low = tt_score - 2 * depth
+            s.frames[fr].excluded = m
+            let v = s.alpha_beta(p, t, h, ctl, low - 1, low, (depth - 1) / 2, ply, cut)
+            s.frames[fr].excluded = 0
+            s.pv_len[ply] = 0
+            if s.stopped { return 0 }
+            if v < low {
+                ext = if !pv && v < low - 20 { 2 } else { 1 }
+            } else {
+                if low >= beta { return low }
+                if tt_score >= beta { ext = -2 } else { if cut { ext = -1 } }
+            }
+        }
+
+        let q = p.after(t, m)
+        s.frames[fr].mv = m
+        s.frames[fr].cont = piece_to(p, m)
+        s.keys.push(q.key)
+        let before = s.nodes
+        let nd = depth - 1 + ext
+        let v: i32 = 0
+        if depth >= 2 && played > (if root { 2 } else { 1 }) {
+            let r = red
+            if noisy { r = r / 2 - hist / 12 } else { r -= hist / 9 }
+            if !was_pv { r += 900 }
+            if pv { r -= 600 }
+            if cut { r += 1400 }
+            if !improving { r += 500 }
+            if tt_noisy && !noisy { r += 700 }
+            if in_check { r -= 500 }
+            if m == s.frames[fr].killer { r -= 900 }
+            if s.frames[fr + 1].cutoffs > 3 { r += 700 }
+            let rr = r / 1024
+            if rr < 0 { rr = 0 }
+            let d = nd - rr
+            if d < 1 { d = 1 }
+            if d > nd { d = nd }
+            v = -s.alpha_beta(q, t, h, ctl, -alpha - 1, -alpha, d, ply + 1, true)
+            if v > alpha && d < nd {
+                let again = nd + (if v > best + 60 + 4 * depth { 1 } else { 0 }) - (if v < best + nd { 1 } else { 0 })
+                if again > d { v = -s.alpha_beta(q, t, h, ctl, -alpha - 1, -alpha, again, ply + 1, !cut) }
+            }
+        } else {
+            if !pv || played > 1 { v = -s.alpha_beta(q, t, h, ctl, -alpha - 1, -alpha, nd, ply + 1, !cut) }
+        }
+        if pv && (played == 1 || v > alpha) { v = -s.alpha_beta(q, t, h, ctl, -beta, -alpha, nd, ply + 1, false) }
+        let _ = s.keys.pop() ?? 0
+        if s.stopped { return 0 }
+        if root { s.root_nodes[m.to_u64() & 4095] += s.nodes - before }
+
+        if v > best {
+            best = v
+            if v > alpha {
+                best_mv = m
+                if root {
+                    s.best = m
+                    s.score = v
+                }
+                if pv {
+                    let row = ply * (MAX_PLY + 2)
+                    let n = s.pv_len[ply + 1]
+                    s.pv[row] = m
+                    for j in 0..n { s.pv[row + j + 1] = s.pv[row + MAX_PLY + 2 + j] }
+                    s.pv_len[ply] = n + 1
+                }
+                if v >= beta { break }
+                alpha = v
+            }
+        }
+        if m != best_mv {
+            if noisy {
+                if nn < 32 {
+                    noisies[nn & 31] = m
+                    nn += 1
+                }
+            } else {
+                if nq < 64 {
+                    quiets[nq & 63] = m
+                    nq += 1
+                }
+            }
+        }
+    }
+
+    if played == 0 { return if excluded != 0 { alpha } else { 0 } }
+    if best >= beta {
+        s.frames[fr].cutoffs += 1
+        let bonus = 300 * depth - 200
+        if bonus > 2600 { bonus = 2600 }
+        if is_capture(best_mv) || is_promo(best_mv) {
+            nudge(mut s.noisy_hist[noisy_at(p, best_mv)], bonus)
+        } else {
+            s.frames[fr].killer = best_mv
+            s.learn_quiet(p, ply, best_mv, bonus)
+            for i in 0..nq { s.learn_quiet(p, ply, quiets[i & 63], -bonus) }
+        }
+        for i in 0..nn { nudge(mut s.noisy_hist[noisy_at(p, noisies[i & 31])], -bonus) }
+    }
+    if excluded == 0 {
+        let bound = if best >= beta { BOUND_LOWER } else { if pv && best_mv != 0 { BOUND_EXACT } else { BOUND_UPPER } }
+        if !in_check && !(best_mv != 0 && is_capture(best_mv)) && best.abs() < MATE_IN_MAX {
+            if !(bound == BOUND_LOWER && best <= ev) && !(bound == BOUND_UPPER && best >= ev) { s.learn_correction(p, best - ev, depth) }
+        }
+        h.store(p.key, best_mv, to_table(best, ply), raw, depth, bound, was_pv, s.age)
+    }
+    best
+}
+
+@inline
+@overflow(wrap)
+priv fn Search.learn_quiet(mut s: Search, p: Position, ply: u64, m: u16, by: i32) {
+    let pt = piece_to(p, m)
+    nudge(mut s.quiet_hist[quiet_at(p, m)], by)
+    nudge(mut s.cont_hist[s.frames[ply + 3].cont * 768 + pt], by)
+    nudge(mut s.cont_hist[s.frames[ply + 2].cont * 768 + pt], by)
+    nudge(mut s.cont_hist[s.frames[ply].cont * 768 + pt], by)
+}
+
+pub fn score_text(v: i32) -> str {
+    if v >= MATE_IN_MAX { return "mate ${(MATE - v + 1) / 2}" }
+    if v <= -MATE_IN_MAX { return "mate ${-(MATE + v) / 2}" }
+    "cp $v"
+}
+
+/// Searches `job` deeper and deeper until a limit is hit. The result is in `s.best` and
+/// `s.score`; worker 0 also prints progress unless `quiet`.
+@overflow(wrap)
+pub fn Search.run(mut s: Search, job: Job, t: Tables, h: Tt, ctl: Control, quiet: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    if job.fresh { s.forget() }
+    s.id = job.id
+    s.limits = job.limits
+    s.nodes = 0
+    s.stopped = false
+    s.age = job.id & 31
+    s.keys = job.past.clone()
+    s.keys.push(job.root.key)
+    for f in mut s.frames { f = Frame { eval: NO_EVAL, mv: 1, cont: 0, killer: 0, excluded: 0, cutoffs: 0 } }
+    for x in mut s.root_nodes { x = 0 }
+    for x in mut s.pv_len { x = 0 }
+    let l = MoveList.new()
+    job.root.generate(t, mut l, true)
+    s.best = if l.n > 0 { l.moves[0] } else { 0 }
+    s.score = 0
+    if l.n == 0 { return }
+
+    let top: u64 = if job.limits.depth == 0 || job.limits.depth > 120 { 120 } else { job.limits.depth }
+    let steady: i32 = 0
+    let prev_best: u16 = 0
+    let prev_score: i32 = 0
+    for d in 1..=top {
+        // Helpers start every other iteration one ply deeper, so threads spread out.
+        let depth: i32 = d.to_i32() + (if s.worker & 1 == 1 && d > 3 { 1 } else { 0 })
+        let delta: i32 = 14
+        let lo: i32 = -INF
+        let hi: i32 = INF
+        if d >= 5 {
+            lo = prev_score - delta
+            hi = prev_score + delta
+        }
+        let shave: i32 = 0
+        s.sel = 0
+        let v: i32 = 0
+        while true {
+            v = s.alpha_beta(job.root, t, h, ctl, lo, hi, (if depth - shave < 1 { 1 } else { depth - shave }), 0, false)
+            if s.stopped { break }
+            if v <= lo {
+                hi = (lo + hi) / 2
+                lo = v - delta
+                shave = 0
+            } else {
+                if v >= hi {
+                    hi = v + delta
+                    if shave < 3 { shave += 1 }
+                } else {
+                    break
+                }
+            }
+            delta += delta / 2 + 2
+            if delta > 600 {
+                lo = -INF
+                hi = INF
+            }
+        }
+        if s.stopped { break }
+        s.score = v
+        ctl.nodes[s.worker].store(s.nodes, .Relaxed)
+        if s.worker != 0 {
+            prev_score = v
+            continue
+        }
+
+        let now = std.sys.Clock.now()
+        if !quiet {
+            let total: u64 = 0
+            for i in 0..ctl.nodes.len() { total += ctl.nodes[i].load(.Relaxed) }
+            let us = (now - job.limits.start) / 1000 + 1
+            let line: std.bytes.Bytes = std.bytes.Bytes.new()
+            line.push_str("info depth $d seldepth ${s.sel} score ${score_text(v)} nodes $total nps ${total * 1000000 / us} hashfull ${h.fullness(s.age)} time ${us / 1000} pv")
+            for j in 0..s.pv_len[0] {
+                line.push_byte(' ')
+                line.push_str(move_text(s.pv[j]))
+            }
+            line.push_byte('\n')
+            std.sys.Stdio.write_out(line) catch { _ => () }
+        }
+
+        if s.best == prev_best { steady += 1 } else { steady = 0 }
+        if job.limits.soft != 0 {
+            // Spend less when the best move is settled, more when the score drops.
+            let share = s.root_nodes[s.best.to_u64() & 4095] * 100 / s.nodes
+            let scale: u64 = 190 - (if share > 95 { 95 } else { share }) * 13 / 10
+            scale = scale * (120 - (if steady > 8 { 8 } else { steady }).to_u64() * 5) / 100
+            let drop = prev_score - v
+            if d > 5 && drop > 10 { scale = scale * (100 + (if drop > 60 { 60 } else { drop }).to_u64()) / 100 }
+            if l.n == 1 { scale = 10 }
+            let budget = (job.limits.soft - job.limits.start) * scale / 100
+            if now - job.limits.start >= budget { break }
+        }
+        prev_best = s.best
+        prev_score = v
+        if s.limits.soft != 0 && v.abs() >= MATE_IN_MAX && d.to_i32() > (MATE - v.abs()) * 2 + 4 { break }
+    }
+    ctl.nodes[s.worker].store(s.nodes, .Relaxed)
+}

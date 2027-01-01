@@ -1,0 +1,183 @@
+// Board geometry. Squares run from a1 = 0 to h8 = 63; colours are 0 (white) and 1 (black).
+namespace sanguine
+
+pub const WHITE: u64 = 0
+pub const BLACK: u64 = 1
+
+pub const PAWN: u64 = 0
+pub const KNIGHT: u64 = 1
+pub const BISHOP: u64 = 2
+pub const ROOK: u64 = 3
+pub const QUEEN: u64 = 4
+pub const KING: u64 = 5
+pub const EMPTY: u8 = 12
+
+pub const FILE_A: u64 = 0x0101010101010101
+pub const FILE_H: u64 = 0x8080808080808080
+pub const RANK_1: u64 = 0xFF
+pub const RANK_8: u64 = 0xFF00000000000000
+pub const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+
+pub const KNIGHT_ATT: [u64; 64] = leaper_table([17, 15, 10, 6, -6, -10, -15, -17])
+pub const KING_ATT: [u64; 64] = leaper_table([1, -1, 7, 8, 9, -7, -8, -9])
+
+@overflow(wrap)
+priv fn leaper_table(steps: [i64; 8]) -> [u64; 64] {
+    let out: [u64; 64] = [0; 64]
+    for sq in 0..64u64 {
+        for k in 0..8u64 {
+            let to: i64 = sq.to_i64() + steps[k]
+            if to >= 0 && to < 64 {
+                let fd: i64 = (to % 8) - (sq % 8).to_i64()
+                if fd <= 2 && fd >= -2 { out[sq] |= 1 << to.to_u64() }
+            }
+        }
+    }
+    out
+}
+
+/// Squares a rook (`diag` false) or bishop (`diag` true) sees from `sq` with `occ` in the way.
+/// Slow and obviously right: it fills the lookup table and checks it in tests.
+@overflow(wrap)
+pub fn ray_attacks(sq: u64, occ: u64, diag: bool) -> u64 {
+    let out: u64 = 0
+    for d in 0..4u64 {
+        let df: i64 = if diag { if d & 1 == 0 { 1 } else { -1 } } else { if d == 0 { 1 } else { if d == 1 { -1 } else { 0 } } }
+        let dr: i64 = if diag { if d & 2 == 0 { 1 } else { -1 } } else { if d == 2 { 1 } else { if d == 3 { -1 } else { 0 } } }
+        let f: i64 = (sq & 7).to_i64() + df
+        let r: i64 = (sq >> 3).to_i64() + dr
+        while f >= 0 && f < 8 && r >= 0 && r < 8 {
+            let b: u64 = 1 << (r * 8 + f).to_u64()
+            out |= b
+            if occ & b != 0 { break }
+            f += df
+            r += dr
+        }
+    }
+    out
+}
+
+/// Blocker squares that matter for a slider on `sq`: its empty-board rays without the far edges.
+@overflow(wrap)
+priv fn slider_mask(sq: u64, diag: bool) -> u64 {
+    let edge_f: u64 = (FILE_A | FILE_H) & ~(FILE_A << (sq & 7))
+    let edge_r: u64 = (RANK_1 | RANK_8) & ~(RANK_1 << (sq & 56))
+    ray_attacks(sq, 0, diag) & ~(edge_f | edge_r)
+}
+
+/// Lookup tables too large to build at compile time.
+pub struct Tables {
+    /// Slider attacks for every blocker set, packed with parallel bit extract.
+    sliders: Vec<u64>
+    rook_mask: [u64; 64]
+    rook_at: [u64; 64]
+    bishop_mask: [u64; 64]
+    bishop_at: [u64; 64]
+    /// Squares strictly between two aligned squares, indexed `a * 64 + b`.
+    between: Vec<u64>
+    /// The whole line through two aligned squares, or 0.
+    line: Vec<u64>
+    /// Late move reductions in 1/1024 plies, indexed `depth * 64 + move number`.
+    lmr: Vec<i32>
+}
+
+@overflow(wrap)
+pub fn Tables.new() -> Tables {
+    let t = Tables {
+        sliders: Vec.filled(107648, 0)
+        rook_mask: [0; 64]
+        rook_at: [0; 64]
+        bishop_mask: [0; 64]
+        bishop_at: [0; 64]
+        between: Vec.filled(4096, 0)
+        line: Vec.filled(4096, 0)
+        lmr: Vec.filled(4096, 0)
+    }
+    let at: u64 = 0
+    for sq in 0..64u64 {
+        for pass in 0..2u64 {
+            let diag = pass == 1
+            let mask = slider_mask(sq, diag)
+            if diag {
+                t.bishop_mask[sq] = mask
+                t.bishop_at[sq] = at
+            } else {
+                t.rook_mask[sq] = mask
+                t.rook_at[sq] = at
+            }
+            let n: u64 = 1 << mask.popcount()
+            for i in 0..n { t.sliders[at + i] = ray_attacks(sq, i.expand_bits(mask), diag) }
+            at += n
+        }
+    }
+    for a in 0..64u64 {
+        for b in 0..64u64 {
+            if a != b {
+                let abit: u64 = 1 << a
+                let bbit: u64 = 1 << b
+                for pass in 0..2u64 {
+                    let diag = pass == 1
+                    if ray_attacks(a, 0, diag) & bbit != 0 {
+                        t.between[a * 64 + b] = ray_attacks(a, bbit, diag) & ray_attacks(b, abit, diag)
+                        t.line[a * 64 + b] = (ray_attacks(a, 0, diag) & ray_attacks(b, 0, diag)) | abit | bbit
+                    }
+                }
+            }
+        }
+    }
+    for d in 1..64u64 {
+        for m in 1..64u64 {
+            let r: f64 = 0.90 + d.to_f64().ln() * m.to_f64().ln() * 0.48
+            t.lmr[d * 64 + m] = (r * 1024.0).to_i32()
+        }
+    }
+    move t
+}
+
+@inline(always)
+pub fn rook_attacks(t: Tables, sq: u64, occ: u64) -> u64 {
+    t.sliders[t.rook_at[sq & 63] + occ.compress_bits(t.rook_mask[sq & 63])]
+}
+
+@inline(always)
+pub fn bishop_attacks(t: Tables, sq: u64, occ: u64) -> u64 {
+    t.sliders[t.bishop_at[sq & 63] + occ.compress_bits(t.bishop_mask[sq & 63])]
+}
+
+/// Squares attacked by all pawns in `b` of colour `us`.
+@inline(always)
+@overflow(wrap)
+pub fn pawn_attacks(b: u64, us: u64) -> u64 {
+    if us == 0 { ((b & ~FILE_A) << 7) | ((b & ~FILE_H) << 9) } else { ((b & ~FILE_A) >> 9) | ((b & ~FILE_H) >> 7) }
+}
+
+/// Every square in front of `b`, the squares themselves left out.
+@inline(always)
+pub fn front_span(b: u64, us: u64) -> u64 {
+    let x = b
+    if us == 0 {
+        x |= x << 8
+        x |= x << 16
+        x |= x << 32
+        x << 8
+    } else {
+        x |= x >> 8
+        x |= x >> 16
+        x |= x >> 32
+        x >> 8
+    }
+}
+
+test "slider lookup agrees with walking the rays" {
+    let t = Tables.new()
+    let occ: u64 = 0x123456789ABCDEF1
+    for sq in 0..64u64 {
+        for k in 0..32u64 {
+            let o = occ.rotate_left(k * 2) & occ.rotate_right(k + sq)
+            assert rook_attacks(t, sq, o) == ray_attacks(sq, o, false)
+            assert bishop_attacks(t, sq, o) == ray_attacks(sq, o, true)
+        }
+    }
+    assert KNIGHT_ATT[0] == 0x20400
+    assert KING_ATT[7] == 0xC040
+}

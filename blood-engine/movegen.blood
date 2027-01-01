@@ -1,0 +1,177 @@
+// Strictly legal move generation from check and pin masks.
+namespace sanguine
+
+/// Moves with their ordering scores. No legal chess position has more than 218 moves.
+pub struct MoveList {
+    moves: [u16; 256]
+    scores: [i32; 256]
+    n: u64
+}
+
+@inline(always)
+pub fn MoveList.new() -> MoveList { MoveList { moves: [0; 256], scores: [0; 256], n: 0 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn MoveList.add(mut l: MoveList, m: u16) {
+    l.moves[l.n & 255] = m
+    l.n += 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn MoveList.add_all(mut l: MoveList, from: u64, targets: u64, enemy: u64) {
+    let b = targets
+    while b != 0 {
+        let to = b.trailing_zeros()
+        b &= b - 1
+        l.add(mv(from, to, ((enemy >> to) & 1) << 2))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn MoveList.add_pawn(mut l: MoveList, from: u64, to: u64, kind: u64, quiets: bool) {
+    if to >= 56 || to < 8 {
+        l.add(mv(from, to, kind | PROMOTE | 3))
+        if quiets || kind == CAPTURE {
+            l.add(mv(from, to, kind | PROMOTE | 0))
+            l.add(mv(from, to, kind | PROMOTE | 2))
+            l.add(mv(from, to, kind | PROMOTE | 1))
+        }
+    } else {
+        l.add(mv(from, to, kind))
+    }
+}
+
+/// Pieces of `color` that stand alone between their king and an enemy slider.
+pub fn Position.pinned(p: Position, t: Tables, color: u64) -> u64 {
+    let k = p.king(color)
+    let them = color ^ 1
+    let occ = p.occ()
+    let snipers = (rook_attacks(t, k, 0) & (p.of(them, ROOK) | p.of(them, QUEEN)))
+        | (bishop_attacks(t, k, 0) & (p.of(them, BISHOP) | p.of(them, QUEEN)))
+    let out: u64 = 0
+    while snipers != 0 {
+        let s = snipers.trailing_zeros()
+        snipers &= snipers.wrapping_sub(1)
+        let mid = t.between[k * 64 + s] & occ
+        if mid != 0 && mid & mid.wrapping_sub(1) == 0 { out |= mid & p.by_color[color & 1] }
+    }
+    out
+}
+
+/// Fills `l` with legal moves: all of them, or only captures and queen promotions.
+@overflow(wrap)
+pub fn Position.generate(p: Position, t: Tables, mut l: MoveList, quiets: bool) {
+    let us = p.stm
+    let them = us ^ 1
+    let own = p.by_color[us & 1]
+    let enemy = p.by_color[them & 1]
+    let occ = own | enemy
+    let k = p.king(us)
+    let wanted = if quiets { ~own } else { enemy }
+
+    // King: step only to squares not attacked once the king has left its own.
+    let kb = KING_ATT[k] & wanted
+    let occ_k = occ ^ (1 << k)
+    while kb != 0 {
+        let to = kb.trailing_zeros()
+        kb &= kb - 1
+        if p.attackers(t, to, occ_k) & enemy == 0 { l.add(mv(k, to, ((enemy >> to) & 1) << 2)) }
+    }
+    if p.checkers & (p.checkers - 1) != 0 { return }
+    let block = if p.checkers == 0 { ALL } else { t.between[k * 64 + p.checkers.trailing_zeros()] | p.checkers }
+    let pinned = p.pinned(t, us)
+    let mask = wanted & block
+
+    let b = p.of(us, KNIGHT) & ~pinned
+    while b != 0 {
+        let s = b.trailing_zeros()
+        b &= b - 1
+        l.add_all(s, KNIGHT_ATT[s] & mask, enemy)
+    }
+    b = p.of(us, BISHOP) | p.of(us, QUEEN)
+    while b != 0 {
+        let s = b.trailing_zeros()
+        b &= b - 1
+        let a = bishop_attacks(t, s, occ) & mask
+        if (pinned >> s) & 1 != 0 { a &= t.line[k * 64 + s] }
+        l.add_all(s, a, enemy)
+    }
+    b = p.of(us, ROOK) | p.of(us, QUEEN)
+    while b != 0 {
+        let s = b.trailing_zeros()
+        b &= b - 1
+        let a = rook_attacks(t, s, occ) & mask
+        if (pinned >> s) & 1 != 0 { a &= t.line[k * 64 + s] }
+        l.add_all(s, a, enemy)
+    }
+
+    let last = if us == 0 { RANK_8 } else { RANK_1 }
+    b = p.of(us, PAWN)
+    while b != 0 {
+        let s = b.trailing_zeros()
+        b &= b - 1
+        let free = if (pinned >> s) & 1 != 0 { t.line[k * 64 + s] } else { ALL }
+        let c = pawn_attacks(1 << s, us) & enemy & block & free
+        while c != 0 {
+            let to = c.trailing_zeros()
+            c &= c - 1
+            l.add_pawn(s, to, CAPTURE, quiets)
+        }
+        let one: u64 = if us == 0 { s + 8 } else { s - 8 }
+        if (occ >> one) & 1 == 0 {
+            let ok = (1 << one) & block & free
+            if ok != 0 && (quiets || ok & last != 0) { l.add_pawn(s, one, QUIET, quiets) }
+            if quiets && (s >> 3) == (if us == 0 { 1 } else { 6 }) {
+                let two: u64 = if us == 0 { s + 16 } else { s - 16 }
+                if (occ >> two) & 1 == 0 && (1 << two) & block & free != 0 { l.add(mv(s, two, DOUBLE)) }
+            }
+        }
+    }
+
+    if p.ep != NO_SQ {
+        let to = p.ep.to_u64() & 63
+        let gone: u64 = 1 << (to ^ 8)
+        let c = pawn_attacks(1 << to, them) & p.of(us, PAWN)
+        while c != 0 {
+            let s = c.trailing_zeros()
+            c &= c - 1
+            // Two pawns leave the board's lines at once, so look at the king afresh.
+            let after = (occ ^ (1 << s) ^ gone) | (1 << to)
+            if p.attackers(t, k, after) & enemy & ~gone == 0 { l.add(mv(s, to, EN_PASSANT)) }
+        }
+    }
+
+    if quiets && p.checkers == 0 {
+        let rights = p.castling.to_u64() >> (us * 2)
+        if rights & 1 != 0 && occ & (0x60 << (us * 56)) == 0 {
+            if p.attackers(t, k + 1, occ) & enemy == 0 && p.attackers(t, k + 2, occ) & enemy == 0 { l.add(mv(k, k + 2, CASTLE_K)) }
+        }
+        if rights & 2 != 0 && occ & (0x0E << (us * 56)) == 0 {
+            if p.attackers(t, k - 1, occ) & enemy == 0 && p.attackers(t, k - 2, occ) & enemy == 0 { l.add(mv(k, k - 2, CASTLE_Q)) }
+        }
+    }
+}
+
+/// Leaf count of the legal move tree, the standard check of a move generator.
+pub fn perft(p: Position, t: Tables, depth: u64) -> u64 {
+    if depth == 0 { return 1 }
+    let l = MoveList.new()
+    p.generate(t, mut l, true)
+    if depth == 1 { return l.n }
+    let total: u64 = 0
+    for i in 0..l.n { total += perft(p.after(t, l.moves[i]), t, depth - 1) }
+    total
+}
+
+/// The legal move written as `text` (such as `e2e4` or `e7e8q`).
+pub fn Position.parse_move(p: Position, t: Tables, text: str) -> Option<u16> {
+    let l = MoveList.new()
+    p.generate(t, mut l, true)
+    for i in 0..l.n {
+        if move_text(l.moves[i]) == text { return .Some(l.moves[i]) }
+    }
+    .None
+}

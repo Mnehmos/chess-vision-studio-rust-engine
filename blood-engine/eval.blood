@@ -1,0 +1,352 @@
+// Evaluation: a tapered sum of weighted features. Every term is linear in the weights, so the
+// same code scores a position and, with `Trace`, lists its features for the fit in `tune/`.
+namespace sanguine
+
+// Where each feature group starts in `W`. Groups of ranks count from the owner's side.
+pub const F_PSQ: u64 = 0
+pub const F_MOB_N: u64 = 384
+pub const F_MOB_B: u64 = 393
+pub const F_MOB_R: u64 = 407
+pub const F_MOB_Q: u64 = 422
+pub const F_PASSED: u64 = 450
+pub const F_PASSED_FREE: u64 = 458
+pub const F_PASSED_OWN_K: u64 = 466
+pub const F_PASSED_THEIR_K: u64 = 474
+pub const F_PHALANX: u64 = 482
+pub const F_SUPPORTED: u64 = 490
+pub const F_ISOLATED: u64 = 498
+pub const F_DOUBLED: u64 = 500
+pub const F_BACKWARD: u64 = 501
+pub const F_PAIR: u64 = 503
+pub const F_ROOK_FILE: u64 = 504
+pub const F_OUTPOST: u64 = 506
+pub const F_BY_PAWN: u64 = 508
+pub const F_BY_MINOR: u64 = 514
+pub const F_BY_ROOK: u64 = 520
+pub const F_HANGING: u64 = 526
+pub const F_PUSH_THREAT: u64 = 527
+pub const F_SHELTER: u64 = 528
+pub const F_STORM: u64 = 544
+pub const F_KING_FILE: u64 = 560
+pub const F_DANGER: u64 = 562
+pub const F_BAD_BISHOP: u64 = 602
+pub const F_TEMPO: u64 = 611
+pub const F_PASSED_SAFE: u64 = 612
+pub const F_BEHIND_PAWN: u64 = 620
+pub const F_COUNT: u64 = 621
+
+/// Packed piece-square scores from white's view, for all twelve pieces.
+pub const PSQ: [i32; 768] = psq_table()
+
+@overflow(wrap)
+priv fn psq_table() -> [i32; 768] {
+    let out: [i32; 768] = [0; 768]
+    for i in 0..384u64 {
+        out[i] = W[i]
+        out[384 + (i ^ 56)] = -W[i]
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mg(s: i32) -> i32 { (s + 0x8000) >> 16 }
+@inline(always)
+pub fn eg(s: i32) -> i32 { s.to_i16().to_i32() }
+
+/// Receives each feature the evaluation finds: weight number `i`, `n` times.
+pub trait Sink {
+    fn add(mut acc: Self, i: u64, n: i32)
+}
+
+@derive(Copy)
+pub struct Score { v: i32 }
+impl Sink for Score {
+    @inline(always)
+    @overflow(wrap)
+    fn add(mut acc: Self, i: u64, n: i32) { acc.v += W[i] * n }
+}
+
+pub struct Trace { n: [i32; 621] }
+impl Sink for Trace {
+    fn add(mut acc: Self, i: u64, n: i32) { acc.n[i] += n }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn distance(a: u64, b: u64) -> u64 {
+    let f: i64 = ((a & 7).to_i64() - (b & 7).to_i64()).abs()
+    let r: i64 = ((a >> 3).to_i64() - (b >> 3).to_i64()).abs()
+    if f > r { f.to_u64() } else { r.to_u64() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rel_rank(sq: u64, us: u64) -> u64 { if us == 0 { sq >> 3 } else { 7 - (sq >> 3) } }
+
+const ADJ_FILES: [u64; 8] = adj_files()
+priv fn adj_files() -> [u64; 8] {
+    let out: [u64; 8] = [0; 8]
+    for f in 0..8u64 {
+        if f > 0 { out[f] |= FILE_A << (f - 1) }
+        if f < 7 { out[f] |= FILE_A << (f + 1) }
+    }
+    out
+}
+
+const DARK: u64 = 0xAA55AA55AA55AA55
+
+/// Everything but material and squares, reported to `s`.
+@overflow(wrap)
+@inline
+pub fn features<S: Sink>(p: Position, t: Tables, mut s: S) {
+    let occ = p.occ()
+    let pawns: [u64; 2] = [p.of(0, PAWN), p.of(1, PAWN)]
+    let patt: [u64; 2] = [pawn_attacks(pawns[0], 0), pawn_attacks(pawns[1], 1)]
+    // Squares attacked by: each side's minors, rooks, everything; and twice by anything.
+    let minor: [u64; 2] = [0, 0]
+    let rook: [u64; 2] = [0, 0]
+    let all: [u64; 2] = [0, 0]
+    let twice: [u64; 2] = [0, 0]
+    let qatt: [u64; 2] = [0, 0]
+    // Attack units against the enemy king.
+    let units: [u64; 2] = [0, 0]
+
+    for us in 0..2u64 {
+        let them = us ^ 1
+        let sign: i32 = if us == 0 { 1 } else { -1 }
+        let k = p.king(us)
+        let ek = p.king(them)
+        let zone = KING_ATT[ek] | (1 << ek)
+        zone |= if us == 0 { zone >> 8 } else { zone << 8 }
+        let own = pawns[us & 1]
+        let blocked = own & (if us == 0 { occ >> 8 } else { occ << 8 })
+        let area = ~(patt[them & 1] | blocked | (1 << k))
+        let pinned = p.pinned(t, us)
+        let a_all = patt[us & 1]
+        let a_twice: u64 = 0
+        let u: u64 = 0
+
+        let b = p.of(us, KNIGHT)
+        while b != 0 {
+            let q = b.trailing_zeros() & 63
+            b &= b - 1
+            let a = if (pinned >> q) & 1 != 0 { 0 } else { KNIGHT_ATT[q] }
+            a_twice |= a_all & a
+            a_all |= a
+            minor[us & 1] |= a
+            s.add(F_MOB_N + (a & area).popcount(), sign)
+            if a & zone != 0 { u += 2 + (a & zone).popcount() }
+            let front = front_span(1 << q, us)
+            if (patt[us & 1] >> q) & 1 != 0 {
+                let side = ((front & ~FILE_A) >> 1) | ((front & ~FILE_H) << 1)
+                if side & pawns[them & 1] == 0 { s.add(F_OUTPOST, sign) }
+            }
+            if ((if us == 0 { p.by_type[0] >> 8 } else { p.by_type[0] << 8 }) >> q) & 1 != 0 { s.add(F_BEHIND_PAWN, sign) }
+        }
+        b = p.of(us, BISHOP)
+        if b & DARK != 0 && b & ~DARK != 0 { s.add(F_PAIR, sign) }
+        while b != 0 {
+            let q = b.trailing_zeros() & 63
+            b &= b - 1
+            let a = bishop_attacks(t, q, occ ^ p.of(us, QUEEN))
+            if (pinned >> q) & 1 != 0 { a &= t.line[k * 64 + q] }
+            a_twice |= a_all & a
+            a_all |= a
+            minor[us & 1] |= a
+            s.add(F_MOB_B + (a & area).popcount(), sign)
+            if a & zone != 0 { u += 2 + (a & zone).popcount() }
+            let same = if (DARK >> q) & 1 != 0 { DARK } else { ~DARK }
+            s.add(F_BAD_BISHOP + (own & same).popcount(), sign)
+            let front = front_span(1 << q, us)
+            if (patt[us & 1] >> q) & 1 != 0 {
+                let side = ((front & ~FILE_A) >> 1) | ((front & ~FILE_H) << 1)
+                if side & pawns[them & 1] == 0 { s.add(F_OUTPOST + 1, sign) }
+            }
+        }
+        b = p.of(us, ROOK)
+        while b != 0 {
+            let q = b.trailing_zeros() & 63
+            b &= b - 1
+            let a = rook_attacks(t, q, occ ^ p.of(us, ROOK) ^ p.of(us, QUEEN))
+            if (pinned >> q) & 1 != 0 { a &= t.line[k * 64 + q] }
+            a_twice |= a_all & a
+            a_all |= a
+            rook[us & 1] |= a
+            s.add(F_MOB_R + (a & area).popcount(), sign)
+            if a & zone != 0 { u += 3 + (a & zone).popcount() }
+            let file = FILE_A << (q & 7)
+            if file & own == 0 { s.add(F_ROOK_FILE + (if file & pawns[them & 1] == 0 { 1 } else { 0 }), sign) }
+        }
+        b = p.of(us, QUEEN)
+        while b != 0 {
+            let q = b.trailing_zeros() & 63
+            b &= b - 1
+            let a = bishop_attacks(t, q, occ) | rook_attacks(t, q, occ)
+            if (pinned >> q) & 1 != 0 { a &= t.line[k * 64 + q] }
+            a_twice |= a_all & a
+            a_all |= a
+            qatt[us & 1] |= a
+            s.add(F_MOB_Q + (a & area).popcount(), sign)
+            if a & zone != 0 { u += 4 + (a & zone).popcount() }
+        }
+        a_twice |= a_all & KING_ATT[k]
+        a_all |= KING_ATT[k]
+        all[us & 1] = a_all
+        twice[us & 1] = a_twice
+        units[us & 1] = u
+    }
+
+    for us in 0..2u64 {
+        let them = us ^ 1
+        let sign: i32 = if us == 0 { 1 } else { -1 }
+        let k = p.king(us)
+        let ek = p.king(them)
+        let own = pawns[us & 1]
+        let foe = pawns[them & 1]
+        let enemy = p.by_color[them & 1]
+        let ours = p.by_color[us & 1]
+
+        // Pawns.
+        let b = own
+        while b != 0 {
+            let q = b.trailing_zeros() & 63
+            b &= b - 1
+            let bit: u64 = 1 << q
+            let r = rel_rank(q, us)
+            let front = front_span(bit, us)
+            let side = ((front & ~FILE_A) >> 1) | ((front & ~FILE_H) << 1)
+            let beside = ((bit & ~FILE_A) >> 1) | ((bit & ~FILE_H) << 1)
+            let file = FILE_A << (q & 7)
+            let open: u64 = if file & foe == 0 { 1 } else { 0 }
+            if beside & own != 0 { s.add(F_PHALANX + r, sign) }
+            let held = patt[us & 1] & bit != 0
+            if held { s.add(F_SUPPORTED + r, sign) }
+            if ADJ_FILES[q & 7] & own == 0 {
+                s.add(F_ISOLATED + open, sign)
+            } else {
+                // Backward: no neighbour level or behind, and the stop square is guarded.
+                let stop = if us == 0 { bit << 8 } else { bit >> 8 }
+                if ADJ_FILES[q & 7] & own & ~side == 0 && patt[them & 1] & stop != 0 { s.add(F_BACKWARD + open, sign) }
+            }
+            if front & own != 0 { s.add(F_DOUBLED, sign) }
+            if (front | side) & foe == 0 && front & own == 0 {
+                let stop = if us == 0 { q + 8 } else { q - 8 }
+                s.add(F_PASSED + r, sign)
+                if (occ >> stop) & 1 == 0 { s.add(F_PASSED_FREE + r, sign) }
+                if front & (all[them & 1] | enemy) == 0 { s.add(F_PASSED_SAFE + r, sign) }
+                if r >= 3 {
+                    s.add(F_PASSED_OWN_K + distance(k, stop), sign)
+                    s.add(F_PASSED_THEIR_K + distance(ek, stop), sign)
+                }
+            }
+        }
+
+        // Threats.
+        let weak = enemy & all[us & 1] & ~patt[them & 1]
+        for kind in 0..5u64 {
+            let v = p.by_type[kind] & enemy
+            if kind > 0 {
+                let n1 = (v & patt[us & 1]).popcount()
+                if n1 != 0 { s.add(F_BY_PAWN + kind, sign * n1.to_i32()) }
+            }
+            let n2 = (v & minor[us & 1] & (if kind < 3 { weak } else { ALL })).popcount()
+            if n2 != 0 { s.add(F_BY_MINOR + kind, sign * n2.to_i32()) }
+            let n3 = (v & rook[us & 1] & (if kind < 4 { weak } else { ALL })).popcount()
+            if n3 != 0 { s.add(F_BY_ROOK + kind, sign * n3.to_i32()) }
+        }
+        let hang = weak & (~all[them & 1] | (twice[us & 1] & ~twice[them & 1]))
+        let hn = hang.popcount()
+        if hn != 0 { s.add(F_HANGING, sign * hn.to_i32()) }
+        let push = (if us == 0 { own << 8 } else { own >> 8 }) & ~occ
+        push |= (if us == 0 { (push & (RANK_1 << 16)) << 8 } else { (push & (RANK_1 << 40)) >> 8 }) & ~occ
+        push &= ~patt[them & 1] & (all[us & 1] | ~all[them & 1])
+        let pn = (pawn_attacks(push, us) & enemy & ~foe).popcount()
+        if pn != 0 { s.add(F_PUSH_THREAT, sign * pn.to_i32()) }
+
+        // Shelter of our own king: nearest own and enemy pawn on its three files.
+        let kf = k & 7
+        let mid = if kf == 0 { 1 } else { if kf == 7 { 6 } else { kf } }
+        let ahead = front_span(1 << k, us) | (RANK_1 << (k & 56))
+        ahead |= ((ahead & ~FILE_A) >> 1) | ((ahead & ~FILE_H) << 1)
+        ahead |= ((ahead & ~FILE_A) >> 1) | ((ahead & ~FILE_H) << 1)
+        for f in mid - 1..mid + 2 {
+            let col = (FILE_A << f) & ahead
+            let on: u64 = if f == kf { 8 } else { 0 }
+            let o = col & own
+            let e = col & foe
+            let near_o: u64 = if o == 0 { 0 } else { rel_rank(if us == 0 { o.trailing_zeros() } else { 63 - o.leading_zeros() }, us) }
+            let near_e: u64 = if e == 0 { 0 } else { rel_rank(if us == 0 { e.trailing_zeros() } else { 63 - e.leading_zeros() }, us) }
+            s.add(F_SHELTER + on + near_o, sign)
+            s.add(F_STORM + on + near_e, sign)
+        }
+        let kfile = FILE_A << kf
+        if kfile & own == 0 { s.add(F_KING_FILE + (if kfile & foe == 0 { 1 } else { 0 }), sign) }
+
+        // Danger to the enemy king, as a lookup on attack units.
+        let u = units[us & 1]
+        if p.of(us, QUEEN) != 0 { u += 4 }
+        let safe = ~ours & (~all[them & 1] | (twice[us & 1] & ~twice[them & 1] & ~patt[them & 1]))
+        let rl = rook_attacks(t, ek, occ)
+        let bl = bishop_attacks(t, ek, occ)
+        if KNIGHT_ATT[ek] & minor[us & 1] & safe & ~bl != 0 { u += 4 }
+        if bl & minor[us & 1] & safe != 0 { u += 2 }
+        if rl & rook[us & 1] & safe != 0 { u += 5 }
+        if (rl | bl) & qatt[us & 1] & safe != 0 { u += 4 }
+        u += (KING_ATT[ek] & all[us & 1] & ~patt[them & 1] & (~twice[them & 1])).popcount() * 2
+        s.add(F_DANGER + (if u > 39 { 39 } else { u }), sign)
+    }
+}
+
+/// How winnable the endgame is for the side ahead, out of 64.
+@overflow(wrap)
+pub fn endgame_scale(p: Position, e: i32) -> i32 {
+    let strong: u64 = if e > 0 { 0 } else { 1 }
+    let sp = p.of(strong, PAWN).popcount()
+    if sp == 0 {
+        let pts: i32 = 0
+        let other: i32 = 0
+        let value: [i32; 6] = [0, 3, 3, 5, 9, 0]
+        for k in 1..5u64 {
+            pts += value[k] * p.of(strong, k).popcount().to_i32()
+            other += value[k] * p.of(strong ^ 1, k).popcount().to_i32()
+        }
+        if pts - other <= 3 { return if pts < 5 { 0 } else { 10 } }
+    }
+    let b0 = p.of(0, BISHOP)
+    let b1 = p.of(1, BISHOP)
+    if b0.popcount() == 1 && b1.popcount() == 1 && (b0 & DARK == 0) != (b1 & DARK == 0) {
+        let others = p.by_type[1] | p.by_type[3] | p.by_type[4]
+        return if others == 0 { 30 } else { 46 }
+    }
+    let n = 40 + sp.to_i32() * 5
+    if n > 64 { 64 } else { n }
+}
+
+/// Score in centipawns (roughly) for the side to move.
+@overflow(wrap)
+pub fn evaluate(p: Position, t: Tables) -> i32 {
+    let s = Score { v: p.psq }
+    features(p, t, mut s)
+    s.add(F_TEMPO, if p.stm == 0 { 1 } else { -1 })
+    let ph = if p.phase > 24 { 24 } else { p.phase }
+    let e = eg(s.v)
+    let v = (mg(s.v) * ph * 64 + e * (24 - ph) * endgame_scale(p, e)) / (24 * 64)
+    if p.stm == 0 { v } else { -v }
+}
+
+/// One record for the fit: phase, endgame scale for each side ahead, then every count as a byte.
+pub fn trace_record(p: Position, t: Tables, mut out: std.bytes.Bytes) {
+    let tr = Trace { n: [0; 621] }
+    features(p, t, mut tr)
+    tr.add(F_TEMPO, if p.stm == 0 { 1 } else { -1 })
+    for sq in 0..64u64 {
+        let pc = p.board[sq].to_u64()
+        if pc < 6 { tr.add(pc * 64 + sq, 1) }
+        if pc >= 6 && pc < 12 { tr.add((pc - 6) * 64 + (sq ^ 56), -1) }
+    }
+    out.push_byte((if p.phase > 24 { 24 } else { p.phase }).to_u8())
+    out.push_byte(endgame_scale(p, 1).to_u8())
+    out.push_byte(endgame_scale(p, -1).to_u8())
+    for i in 0..F_COUNT { out.push_byte(tr.n[i].to_u8()) }
+}

@@ -1,0 +1,114 @@
+// The transposition table, shared by all search threads without locks.
+namespace sanguine
+
+pub const BOUND_NONE: u64 = 0
+pub const BOUND_UPPER: u64 = 1
+pub const BOUND_LOWER: u64 = 2
+pub const BOUND_EXACT: u64 = 3
+
+/// Two words per entry. The first is key ^ data, so an entry torn between two threads never
+/// matches its key. Data packs move 16, score 16, eval 16, depth 8, bound 2, was-pv 1, age 5.
+pub struct Tt {
+    cells: Vec<std.sync.Atomic<u64>>
+    buckets: u64
+}
+
+@derive(Copy)
+pub struct Hit {
+    found: bool
+    mv: u16
+    score: i32
+    eval: i32
+    depth: i32
+    bound: u64
+    pv: bool
+}
+
+const WAYS: u64 = 4
+
+@overflow(wrap)
+pub fn Tt.new(mb: u64) -> Tt {
+    let buckets = mb * 1024 * 1024 / (16 * WAYS)
+    let n = buckets * WAYS * 2
+    let cells: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(n)
+    for _ in 0..n { cells.push(std.sync.Atomic.new(0u64)) }
+    Tt { cells: move cells, buckets }
+}
+
+pub fn Tt.clear(h: Tt) {
+    for i in 0..h.cells.len() { h.cells[i].store(0, .Relaxed) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Tt.slot(h: Tt, key: u64) -> u64 { ((key >> 32) * h.buckets >> 32) * (WAYS * 2) }
+
+@inline
+@overflow(wrap)
+pub fn Tt.probe(h: Tt, key: u64) -> Hit {
+    let at = h.slot(key)
+    for w in 0..WAYS {
+        let d = h.cells[at + w * 2 + 1].load(.Relaxed)
+        if h.cells[at + w * 2].load(.Relaxed) ^ d == key && d != 0 {
+            return Hit {
+                found: true
+                mv: d.to_u16()
+                score: (d >> 16).to_i16().to_i32()
+                eval: (d >> 32).to_i16().to_i32()
+                depth: ((d >> 48) & 255).to_i32()
+                bound: (d >> 56) & 3
+                pv: (d >> 58) & 1 != 0
+            }
+        }
+    }
+    Hit { found: false, mv: 0, score: 0, eval: 0, depth: 0, bound: BOUND_NONE, pv: false }
+}
+
+@inline
+@overflow(wrap)
+pub fn Tt.store(h: Tt, key: u64, mv: u16, score: i32, eval: i32, depth: i32, bound: u64, pv: bool, age: u64) {
+    let at = h.slot(key)
+    let best: u64 = 0
+    let worst: i64 = std.i64.MAX
+    let m = mv
+    for w in 0..WAYS {
+        let d = h.cells[at + w * 2 + 1].load(.Relaxed)
+        if h.cells[at + w * 2].load(.Relaxed) ^ d == key {
+            if m == 0 { m = d.to_u16() }
+            let old = ((d >> 48) & 255).to_i32()
+            // Keep a much deeper result of this search over a shallow bound.
+            if bound != BOUND_EXACT && depth + 4 < old && (d >> 59) == (age & 31) { return }
+            best = w
+            worst = std.i64.MIN
+            break
+        }
+        let stale: u64 = (age - (d >> 59)) & 31
+        let worth: i64 = if d == 0 { -10000 } else { ((d >> 48) & 255).to_i64() - stale.to_i64() * 8 }
+        if worth < worst {
+            worst = worth
+            best = w
+        }
+    }
+    let dd: i32 = if depth < 0 { 0 } else { depth }
+    let data = m.to_u64()
+        | (score.to_u64() & 0xFFFF) << 16
+        | (eval.to_u64() & 0xFFFF) << 32
+        | dd.to_u64() << 48
+        | bound << 56
+        | (if pv { 1 } else { 0 }) << 58
+        | (age & 31) << 59
+    h.cells[at + best * 2].store(key ^ data, .Relaxed)
+    h.cells[at + best * 2 + 1].store(data, .Relaxed)
+}
+
+/// Permille of sampled entries written by the current search.
+pub fn Tt.fullness(h: Tt, age: u64) -> u64 {
+    let n: u64 = 0
+    let used: u64 = 0
+    while n < 1000 && n * 2 + 1 < h.cells.len() {
+        let d = h.cells[n * 2 + 1].load(.Relaxed)
+        if d != 0 && (d >> 59) == (age & 31) { used += 1 }
+        n += 1
+    }
+    used
+}

@@ -1,0 +1,6 @@
+/sg*
+/sanguine
+*.tr
+*.fen
+*.y
+__pycache__/
