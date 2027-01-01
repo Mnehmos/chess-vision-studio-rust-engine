@@ -331,7 +331,8 @@ Benchmarks and dated reports:
 - `benchmarks/README.md` — the gate ladder.
 - `benchmarks/loop/README.md` — the self-improving loop for the no-net engine. Results: `benchmarks/loop/pilot/README.md`,
   `benchmarks/loop/no-net-3000/README.md`, `benchmarks/loop/kaizen-1/README.md`,
-  `benchmarks/loop/kaizen-2/README.md`, `benchmarks/loop/small-net/README.md`.
+  `benchmarks/loop/kaizen-2/README.md`, `benchmarks/loop/small-net/README.md`,
+  `benchmarks/loop/kaizen-net/README.md`.
 - `benchmarks/ANCHOR_2026-09-10.md`, `benchmarks/ANCHOR_2026-09-11.md` — native Stockfish anchors.
 - `benchmarks/INV1_GATE_INTEGRITY_2026-09-09.md` — which gate records are superseded and why.
 - `benchmarks/ENGINE_STRENGTH_AUDIT.md`, `benchmarks/BASELINE_2026-06-19.md`,
