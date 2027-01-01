@@ -1,0 +1,304 @@
+// The position: piece bitboards, a mailbox, and incrementally kept keys and scores.
+namespace sanguine
+
+/// A move packs from (6 bits), to (6 bits) and a kind (4 bits). Kinds from 8 up promote, and
+/// bit 2 of the kind is set on every capture.
+pub const QUIET: u64 = 0
+pub const DOUBLE: u64 = 1
+pub const CASTLE_K: u64 = 2
+pub const CASTLE_Q: u64 = 3
+pub const CAPTURE: u64 = 4
+pub const EN_PASSANT: u64 = 5
+pub const PROMOTE: u64 = 8
+
+pub const NO_SQ: u8 = 64
+pub const EMPTY: u8 = 255
+pub const LIGHT: u64 = 0x55AA55AA55AA55AA
+
+@inline(always)
+@overflow(wrap)
+pub fn mv(from: u64, to: u64, kind: u64) -> u16 { (from | to << 6 | kind << 12).to_u16() }
+@inline(always)
+@overflow(wrap)
+pub fn mv_from(m: u16) -> u64 { m.to_u64() & 63 }
+@inline(always)
+@overflow(wrap)
+pub fn mv_to(m: u16) -> u64 { (m.to_u64() >> 6) & 63 }
+@inline(always)
+@overflow(wrap)
+pub fn mv_kind(m: u16) -> u64 { m.to_u64() >> 12 }
+@inline(always)
+@overflow(wrap)
+pub fn is_capture(m: u16) -> bool { m & 0x4000 != 0 }
+@inline(always)
+@overflow(wrap)
+pub fn is_promo(m: u16) -> bool { m & 0x8000 != 0 }
+/// The piece type a promotion makes (only for kinds from 8 up).
+@inline(always)
+@overflow(wrap)
+pub fn promo_piece(m: u16) -> u64 { (mv_kind(m) & 3) + 1 }
+
+@derive(Copy)
+pub struct Position {
+    /// Pieces of both colours by type.
+    by_type: [u64; 6]
+    by_color: [u64; 2]
+    /// Piece on each square: type + 8 * colour, or `EMPTY`.
+    board: [u8; 64]
+    key: u64
+    /// Key of the pawns alone, and of each side's other pieces.
+    pawn_key: u64
+    piece_key: [u64; 2]
+    /// Enemy pieces giving check.
+    checkers: u64
+    stm: u64
+    /// 1, 2: white king and queen side; 4, 8: black.
+    castling: u8
+    /// The square passed over by a double push just played, whether or not it can be taken.
+    ep: u8
+    rule50: u16
+}
+
+/// Random keys: piece, side to move, castling rights, en passant file. The last entry is
+/// "no en passant square" and stays zero.
+pub const ZOBRIST: [u64; 794] = zobrist_table()
+const Z_STM: u64 = 768
+const Z_CASTLE: u64 = 769
+const Z_EP: u64 = 785
+
+@overflow(wrap)
+priv fn zobrist_table() -> [u64; 794] {
+    let out: [u64; 794] = [0; 794]
+    let s: u64 = 0x9E3779B97F4A7C15
+    for i in 0..793u64 {
+        s += 0x9E3779B97F4A7C15
+        let z = s
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+        out[i] = z ^ (z >> 31)
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ep_key(ep: u8) -> u64 { ZOBRIST[Z_EP + (if ep == NO_SQ { 8 } else { (ep & 7).to_u64() })] }
+
+/// Castling rights that survive a move touching each square.
+const KEEP_RIGHTS: [u8; 64] = rights_table()
+priv fn rights_table() -> [u8; 64] {
+    let out: [u8; 64] = [15; 64]
+    out[0] = 13
+    out[4] = 12
+    out[7] = 14
+    out[56] = 7
+    out[60] = 3
+    out[63] = 11
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Position.occ(p: Position) -> u64 { p.by_color[0] | p.by_color[1] }
+@inline(always)
+@overflow(wrap)
+pub fn Position.of(p: Position, color: u64, kind: u64) -> u64 { p.by_type[kind] & p.by_color[color & 1] }
+@inline(always)
+@overflow(wrap)
+pub fn Position.king(p: Position, color: u64) -> u64 { p.of(color, KING).trailing_zeros() & 63 }
+/// Type of the piece on `sq`; a pawn (0) if the square is empty.
+@inline(always)
+@overflow(wrap)
+pub fn Position.kind_at(p: Position, sq: u64) -> u64 {
+    let v = p.board[sq & 63]
+    if v == EMPTY { 0 } else { (v & 7).to_u64() }
+}
+@inline(always)
+@overflow(wrap)
+pub fn Position.has_pieces(p: Position, color: u64) -> bool {
+    p.by_color[color & 1] & ~(p.by_type[0] | p.by_type[5]) != 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Position.toggle(mut p: Position, color: u64, kind: u64, sq: u64) {
+    let b: u64 = 1 << sq
+    p.by_type[kind] ^= b
+    p.by_color[color & 1] ^= b
+    let z = ZOBRIST[(color * 6 + kind) * 64 + sq]
+    p.key ^= z
+    if kind == PAWN { p.pawn_key ^= z } else { p.piece_key[color & 1] ^= z }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Position.put(mut p: Position, color: u64, kind: u64, sq: u64) {
+    p.toggle(color, kind, sq)
+    p.board[sq & 63] = (color * 8 + kind).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Position.take(mut p: Position, color: u64, kind: u64, sq: u64) {
+    p.toggle(color, kind, sq)
+    p.board[sq & 63] = EMPTY
+}
+
+/// All pieces of both colours that attack `sq` when `occ` is occupied.
+@inline
+@overflow(wrap)
+pub fn Position.attackers(p: Position, t: Tables, sq: u64, occ: u64) -> u64 {
+    let b: u64 = 1 << (sq & 63)
+    (pawn_attacks(b, BLACK) & p.of(WHITE, PAWN))
+        | (pawn_attacks(b, WHITE) & p.of(BLACK, PAWN))
+        | (KNIGHT_ATT[sq & 63] & p.by_type[1])
+        | (KING_ATT[sq & 63] & p.by_type[5])
+        | (bishop_attacks(t, sq, occ) & (p.by_type[2] | p.by_type[4]))
+        | (rook_attacks(t, sq, occ) & (p.by_type[3] | p.by_type[4]))
+}
+
+/// The position after the legal move `m`.
+@overflow(wrap)
+pub fn Position.after(p: Position, t: Tables, m: u16) -> Position {
+    let q = p
+    let us = p.stm
+    let them = us ^ 1
+    let from = mv_from(m)
+    let to = mv_to(m)
+    let kind = mv_kind(m)
+    let piece = p.kind_at(from)
+
+    q.rule50 += 1
+    q.key ^= ep_key(p.ep) ^ ZOBRIST[Z_CASTLE + (p.castling & 15).to_u64()] ^ ZOBRIST[Z_STM]
+    q.ep = NO_SQ
+
+    if is_capture(m) {
+        let at = if kind == EN_PASSANT { to ^ 8 } else { to }
+        q.take(them, p.kind_at(at), at)
+        q.rule50 = 0
+    }
+    q.take(us, piece, from)
+    if is_promo(m) { q.put(us, promo_piece(m), to) } else { q.put(us, piece, to) }
+
+    if piece == PAWN {
+        q.rule50 = 0
+        if kind == DOUBLE { q.ep = ((from + to) >> 1).to_u8() }
+    }
+    if kind == CASTLE_K {
+        q.take(us, ROOK, to + 1)
+        q.put(us, ROOK, to - 1)
+    }
+    if kind == CASTLE_Q {
+        q.take(us, ROOK, to - 2)
+        q.put(us, ROOK, to + 1)
+    }
+    q.castling = p.castling & KEEP_RIGHTS[from] & KEEP_RIGHTS[to]
+    q.key ^= ep_key(q.ep) ^ ZOBRIST[Z_CASTLE + (q.castling & 15).to_u64()]
+    q.stm = them
+    q.checkers = q.attackers(t, q.king(them), q.occ()) & q.by_color[us & 1]
+    q
+}
+
+/// The position after passing the turn. Only for positions without check.
+@overflow(wrap)
+pub fn Position.after_null(p: Position) -> Position {
+    let q = p
+    q.key ^= ep_key(p.ep) ^ ZOBRIST[Z_STM]
+    q.ep = NO_SQ
+    q.stm ^= 1
+    q.rule50 += 1
+    q
+}
+
+/// Neither side can ever mate: bare kings, one minor piece, or only bishops of one square colour.
+pub fn Position.dead_draw(p: Position) -> bool {
+    if p.by_type[0] | p.by_type[3] | p.by_type[4] != 0 { return false }
+    let n = (p.by_type[1] | p.by_type[2]).popcount()
+    let light = p.by_type[2] & LIGHT
+    n <= 1 || p.by_type[1] == 0 && (light == 0 || light == p.by_type[2])
+}
+
+pub struct BadFen { why: str }
+
+const PIECE_CHARS: str = "PNBRQKpnbrqk"
+pub const START_FEN: str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+pub fn Position.from_fen(t: Tables, fen: str) -> Position fails { BadFen } {
+    let p = Position {
+        by_type: [0; 6], by_color: [0; 2], board: [EMPTY; 64], key: 0, pawn_key: 0, piece_key: [0; 2]
+        checkers: 0, stm: 0, castling: 0, ep: NO_SQ, rule50: 0
+    }
+    let parts: Vec<str> = []
+    for w in fen.split(" ") {
+        if !w.is_empty() { parts.push(w.clone()) }
+    }
+    if parts.len() < 2 { fail BadFen { why: "needs a board and a side to move" } }
+    let names: [u8] = PIECE_CHARS
+    let f: u64 = 0
+    let r: u64 = 7
+    for i in 0..parts[0].len() {
+        let c = parts[0].byte(i)
+        if c == '/' {
+            if f != 8 || r == 0 { fail BadFen { why: "bad rank" } }
+            f = 0
+            r -= 1
+        } else {
+            if c >= '1' && c <= '8' {
+                f += (c - '0').to_u64()
+            } else {
+                let pc: u64 = 12
+                for k in 0..12u64 {
+                    if names[k] == c { pc = k }
+                }
+                if pc == 12 || f > 7 { fail BadFen { why: "bad piece placement" } }
+                p.put(pc / 6, pc % 6, r * 8 + f)
+                f += 1
+            }
+            if f > 8 { fail BadFen { why: "rank too long" } }
+        }
+    }
+    if r != 0 || f != 8 { fail BadFen { why: "board is incomplete" } }
+    if p.of(0, KING).popcount() != 1 || p.of(1, KING).popcount() != 1 { fail BadFen { why: "each side needs one king" } }
+    if p.by_type[0] & (RANK_1 | RANK_8) != 0 { fail BadFen { why: "pawn on the first or last rank" } }
+    if parts[1] == "b" { p.stm = 1 } else { if parts[1] != "w" { fail BadFen { why: "side to move must be w or b" } } }
+    if parts.len() > 2 {
+        for i in 0..parts[2].len() {
+            let c = parts[2].byte(i)
+            if c == 'K' && p.board[4] == 5 && p.board[7] == 3 { p.castling |= 1 }
+            if c == 'Q' && p.board[4] == 5 && p.board[0] == 3 { p.castling |= 2 }
+            if c == 'k' && p.board[60] == 13 && p.board[63] == 11 { p.castling |= 4 }
+            if c == 'q' && p.board[60] == 13 && p.board[56] == 11 { p.castling |= 8 }
+        }
+    }
+    if parts.len() > 3 && parts[3].len() == 2 {
+        let ef = parts[3].byte(0).to_u64()
+        let er = parts[3].byte(1).to_u64()
+        let want: u64 = if p.stm == 0 { '6' } else { '3' }
+        if ef >= 97 && ef <= 104 && er == want {
+            let sq = (er - 49) * 8 + ef - 97
+            let behind: u64 = 1 << (sq ^ 8)
+            let free = p.occ() & (1 << sq) == 0
+            if free && p.of(p.stm ^ 1, PAWN) & behind != 0 { p.ep = sq.to_u8() }
+        }
+    }
+    if parts.len() > 4 { p.rule50 = std.num.min(std.num.parse_u64(parts[4]) ?? 0, 200).to_u16() }
+    if p.stm == 1 { p.key ^= ZOBRIST[Z_STM] }
+    p.key ^= ep_key(p.ep) ^ ZOBRIST[Z_CASTLE + (p.castling & 15).to_u64()]
+    p.checkers = p.attackers(t, p.king(p.stm), p.occ()) & p.by_color[(p.stm ^ 1) & 1]
+    if p.attackers(t, p.king(p.stm ^ 1), p.occ()) & p.by_color[p.stm & 1] != 0 { fail BadFen { why: "the side not to move is in check" } }
+    p
+}
+
+pub fn move_text(m: u16) -> str {
+    if m == 0 { return "0000" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for sq in [mv_from(m), mv_to(m)] {
+        b.push_byte(97 + (sq & 7).to_u8())
+        b.push_byte(49 + (sq >> 3).to_u8())
+    }
+    if is_promo(m) {
+        let names: [u8; 6] = b"pnbrqk"
+        b.push_byte(names[promo_piece(m)])
+    }
+    b.to_str() ?? "0000"
+}

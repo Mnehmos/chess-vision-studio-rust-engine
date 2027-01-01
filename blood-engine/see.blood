@@ -1,0 +1,61 @@
+// Static exchange evaluation: does a capture sequence on one square win material?
+namespace sanguine
+
+pub const SEE_VALUE: [i32; 8] = [100, 320, 330, 500, 900, 20000, 0, 0]
+
+/// Whether playing `m` and trading on its target square gains at least `least`. A promotion counts as
+/// a plain pawn move.
+@overflow(wrap)
+pub fn see_ge(p: Position, t: Tables, m: u16, least: i32) -> bool {
+    let kind = mv_kind(m)
+    if kind == CASTLE_K || kind == CASTLE_Q { return least <= 0 }
+    let from = mv_from(m)
+    let to = mv_to(m)
+    let us = p.stm
+    let occ = (p.occ() & ~(1 << from)) | (1 << to)
+    let bal: i32 = -least
+    if kind == EN_PASSANT {
+        occ &= ~(1 << (to ^ 8))
+        bal += 100
+    } else {
+        // An empty square holds 255, which ends in the entry for nothing.
+        bal += SEE_VALUE[(p.board[to] & 7).to_u64()]
+    }
+    // What is left for the side that just moved if its piece is then lost.
+    if bal < 0 { return false }
+    bal -= SEE_VALUE[(p.board[from] & 7).to_u64()]
+    if bal >= 0 { return true }
+
+    let diag = p.by_type[2] | p.by_type[4]
+    let orth = p.by_type[3] | p.by_type[4]
+    let att = p.attackers(t, to, occ) & occ
+    let side = us ^ 1
+    while true {
+        let mine = att & p.by_color[side & 1]
+        if mine == 0 { break }
+        let k: u64 = 0
+        while k < 5 && mine & p.by_type[k] == 0 { k += 1 }
+        let set = mine & p.by_type[k]
+        // A king may not capture into a defended square.
+        if k == 5 && att & p.by_color[(side ^ 1) & 1] != 0 { break }
+        side ^= 1
+        bal = -bal - 1 - SEE_VALUE[k]
+        if bal >= 0 { break }
+        occ ^= set & (0 - set)
+        if k == 0 || k == 2 || k == 4 { att |= bishop_attacks(t, to, occ) & diag }
+        if k == 3 || k == 4 { att |= rook_attacks(t, to, occ) & orth }
+        att &= occ
+    }
+    side != us
+}
+
+test "static exchange" {
+    let t = Tables.new()
+    let p = Position.from_fen(t, "1k1r4/1pp4p/p7/4p3/8/P5P1/1PP4P/2K1R3 w - - 0 1")?
+    assert see_ge(p, t, mv(4, 36, CAPTURE), 100)
+    assert !see_ge(p, t, mv(4, 36, CAPTURE), 101)
+    let q = Position.from_fen(t, "1k1r3q/1ppn3p/p4b2/4p3/8/P2N2P1/1PP1R1BP/2K1Q3 w - - 0 1")?
+    assert !see_ge(q, t, mv(19, 36, CAPTURE), 0)
+    assert see_ge(q, t, mv(19, 36, CAPTURE), -220)
+    assert !see_ge(q, t, mv(19, 36, CAPTURE), -219)
+}

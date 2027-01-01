@@ -1,0 +1,106 @@
+// A learned rating of quiet moves, as in the Rust engine's `src/search/quiet_prior.rs`. Unlike
+// history it does not start empty: it scores a move before the search has seen any cutoff.
+namespace sanguine
+
+const PRIOR_TO: u64 = 768
+const PRIOR_SAFETY: u64 = 1536
+const PRIOR_THREAT: u64 = 1632
+
+/// What the other side attacks, by how cheap the attacker is, worked out once per node.
+@derive(Copy)
+pub struct Threats {
+    /// Per own piece: squares attacked by a less valuable enemy piece.
+    lesser: [u64; 6]
+    all: u64
+}
+
+@overflow(wrap)
+pub fn Threats.of(p: Position, t: Tables) -> Threats {
+    let them = p.stm ^ 1
+    let enemy = p.by_color[them & 1]
+    let occ = p.occ()
+    let pawn = pawn_attacks(enemy & p.by_type[PAWN], them)
+    let minor: u64 = 0
+    let b = enemy & p.by_type[KNIGHT]
+    while b != 0 {
+        minor |= KNIGHT_ATT[b.trailing_zeros() & 63]
+        b &= b - 1
+    }
+    b = enemy & p.by_type[BISHOP]
+    while b != 0 {
+        minor |= bishop_attacks(t, b.trailing_zeros(), occ)
+        b &= b - 1
+    }
+    let rook: u64 = 0
+    b = enemy & p.by_type[ROOK]
+    while b != 0 {
+        rook |= rook_attacks(t, b.trailing_zeros(), occ)
+        b &= b - 1
+    }
+    let queen: u64 = 0
+    b = enemy & p.by_type[QUEEN]
+    while b != 0 {
+        queen |= queen_attacks(t, b.trailing_zeros(), occ)
+        b &= b - 1
+    }
+    Threats {
+        lesser: [0, pawn, pawn, pawn | minor, pawn | minor | rook, 0]
+        all: pawn | minor | rook | queen | KING_ATT[p.king(them) & 63]
+    }
+}
+
+@derive(Copy)
+pub struct Prior {
+    us: u64
+    late: u64
+    own_pawn: u64
+    king: u64
+    /// Per moving piece: more valuable enemy pieces.
+    higher: [u64; 6]
+}
+
+@overflow(wrap)
+pub fn Prior.of(p: Position) -> Prior {
+    let enemy = p.by_color[(p.stm ^ 1) & 1]
+    let q = enemy & p.by_type[QUEEN]
+    let rq = enemy & p.by_type[ROOK] | q
+    let units = (p.by_type[KNIGHT] | p.by_type[BISHOP]).popcount() + 2 * p.by_type[ROOK].popcount() + 4 * p.by_type[QUEEN].popcount()
+    Prior {
+        us: p.stm
+        late: if units < 12 { 1 } else { 0 }
+        own_pawn: pawn_attacks(p.of(p.stm, PAWN), p.stm)
+        king: enemy & p.by_type[KING]
+        higher: [enemy & (p.by_type[KNIGHT] | p.by_type[BISHOP]) | rq, rq, rq, q, 0, 0]
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bit_if(hit: u64, shift: u64) -> u64 { if hit != 0 { 1 << shift } else { 0 } }
+
+@inline(always)
+@overflow(wrap)
+pub fn Prior.score(r: Prior, h: Threats, p: Position, t: Tables, piece: u64, m: u16) -> i32 {
+    let from = mv_from(m)
+    let to = mv_to(m)
+    let f: u64 = 1 << from
+    let b: u64 = 1 << to
+    let occ = (p.occ() ^ f) | b
+    let att = if piece == PAWN { pawn_attacks(b, r.us) } else {
+        if piece == KNIGHT { KNIGHT_ATT[to] } else {
+            if piece == BISHOP { bishop_attacks(t, to, occ) } else {
+                if piece == ROOK { rook_attacks(t, to, occ) } else {
+                    if piece == QUEEN { queen_attacks(t, to, occ) } else { 0 }
+                }
+            }
+        }
+    }
+    let flip = r.us * 56
+    let base = (r.late * 6 + piece) * 64
+    let safety = bit_if(h.lesser[piece] & f, 0) | bit_if(h.lesser[piece] & b, 1) | bit_if(h.all & b, 2) | bit_if(r.own_pawn & b, 3)
+    let threat = bit_if(att & r.higher[piece], 0) | bit_if(att & r.king, 1) | bit_if(h.all & b, 2)
+    PRIOR[base + (from ^ flip)].to_i32()
+        + PRIOR[PRIOR_TO + base + (to ^ flip)].to_i32()
+        + PRIOR[PRIOR_SAFETY + piece * 16 + safety].to_i32()
+        + PRIOR[PRIOR_THREAT + piece * 8 + threat].to_i32()
+}

@@ -1,0 +1,709 @@
+// The handcrafted evaluation: a sum of (middlegame, endgame) weights, blended by the material
+// left. It is the Rust engine's `src/eval/terms.rs`, term for term, with the weights fitted for
+// use beside the neural net in `net.blood`.
+namespace sanguine
+
+// Where each group of weights starts in `TERMS`. Ranks and squares are seen from the side that
+// owns the term. "Mirrored" boards are flipped left to right so that the king in question stands
+// on files e to h.
+const MATERIAL: u64 = 0
+const OWN_PST: u64 = 5  // mirrored by the own king
+const ENEMY_PST: u64 = 389  // mirrored by the enemy king
+const MOBILITY: u64 = 709
+// Pawns
+const PASSED: u64 = 821  // rank
+const CANDIDATE: u64 = 829  // rank
+const PASSED_OWN_KING: u64 = 837  // rank 4 to 7, distance
+const PASSED_ENEMY_KING: u64 = 869
+const PAWN_GUARDED: u64 = 901  // rank
+const PHALANX: u64 = 909  // rank
+const ISOLATED: u64 = 917  // enemy pawn ahead on the file or not, file from the edge
+const DOUBLED: u64 = 925  // by isolation
+const BACKWARD: u64 = 927  // enemy pawn ahead on the file or not
+const ISLANDS: u64 = 929
+// Passed pawns and pieces
+const PASSED_STOP_BLOCKED: u64 = 930  // rank, enemy piece in front
+const PASSED_STOP_OWN: u64 = 938
+const PASSED_STOP_HIT: u64 = 946  // the square in front is attacked and not defended
+const PASSED_PATH_FREE: u64 = 954  // no square on the way is attacked or occupied
+const PASSED_ROOK_BEHIND: u64 = 962  // own, enemy
+const PASSED_NO_PIECES: u64 = 964  // the opponent has only pawns
+// Pieces
+const ROOK_OPEN: u64 = 972
+const ROOK_SEMI: u64 = 973
+const ROOK_SEVENTH: u64 = 974
+const ROOK_ON_QUEEN_FILE: u64 = 975
+const ROOK_SHUT_IN: u64 = 976
+const BISHOP_PAIR: u64 = 977  // by own pawns
+const BISHOP_PAWNS: u64 = 986  // own pawns on the bishop's color
+const BISHOP_FIXED_PAWNS: u64 = 995  // blocked own pawns on its color
+const LONG_DIAGONAL: u64 = 1002
+const MINOR_GUARDED: u64 = 1003
+const MINOR_BEHIND_PAWN: u64 = 1005
+const OUTPOST: u64 = 1007  // piece, guarded by a pawn or not
+const OUTPOST_REACH: u64 = 1011
+const KING_DISTANCE: u64 = 1012  // piece, distance to the enemy king
+const OWN_KING_DISTANCE: u64 = 1044  // minor piece, distance to the own king
+// Threats, by victim
+const THREAT_PAWN: u64 = 1060
+const THREAT_MINOR: u64 = 1065  // victim defended or not
+const THREAT_ROOK: u64 = 1075
+const THREAT_KING: u64 = 1085
+const HANGING: u64 = 1087
+const PUSH_THREAT: u64 = 1092
+const RESTRICTED: u64 = 1093
+const QUEEN_CHASE: u64 = 1094  // safe square from which N, B, R attacks the queen
+const SPACE: u64 = 1097
+// Kings
+const SHELTER: u64 = 1098  // file from the edge, rank of own pawn (0 = none)
+const STORM: u64 = 1130  // blocked by an own pawn or not, file, rank of enemy pawn
+const KING_FILE: u64 = 1194  // own pawn missing, both missing; king's own file
+const DANGER: u64 = 1197  // attacker has a queen or not; pieces of a line through the units
+const DANGER_WEAK: u64 = 1209
+const SAFE_CHECK: u64 = 1210
+const UNSAFE_CHECK: u64 = 1214
+const FLANK: u64 = 1215  // attacks and defences in the king's part of the board
+const KING_PAWN_DISTANCE: u64 = 1217
+// Balance of material: own counts multiplied, and own against enemy counts
+const PAIRS: u64 = 1225
+const VERSUS: u64 = 1240
+const TEMPO: u64 = 1250
+// Pawn pairs, by the first pawn's mirrored square
+const PAWN_BESIDE: u64 = 1251  // own pawn one file towards h: rank difference -2 to 2
+const PAWN_FACING: u64 = 1571  // enemy pawn 1 to 3 ranks ahead: same file, next file
+const CONNECTED_PASSED: u64 = 1955  // rank
+const ATTACKERS: u64 = 1963  // which piece types reach the king's zone
+const THREAT_QUEEN: u64 = 1979
+const ON_MOVE_HANGING: u64 = 1989  // the attacker is to move
+const ON_MOVE_PAWN: u64 = 1994
+const ON_MOVE_CHECK: u64 = 1999
+const PINNED: u64 = 2000  // to its king, by piece
+// Corrections to the piece-square boards by the zone of the king they are mirrored by
+const OWN_ZONE: u64 = 2004
+const ENEMY_ZONE: u64 = 3284
+const TERM_COUNT: u64 = 4564
+
+/// The two zone tables with the plain boards already added: own king's zones first.
+const BOARDS: [i64; 2560] = boards()
+
+@overflow(wrap)
+priv fn boards() -> [i64; 2560] {
+    let out: [i64; 2560] = [0; 2560]
+    for i in 0..1280u64 {
+        out[i] = TERMS[OWN_ZONE + i] + TERMS[OWN_PST + i % 320]
+        out[1280 + i] = TERMS[ENEMY_ZONE + i] + TERMS[ENEMY_PST + i % 320]
+    }
+    out
+}
+
+const CENTRE_FILES: u64 = 0x3C3C3C3C3C3C3C3C
+/// Corners of the lines through the king-danger units.
+const DANGER_KNOTS: [i32; 6] = [0, 6, 12, 18, 26, 36]
+const UNITS: [i32; 5] = [0, 2, 2, 3, 4]
+const CHECK_DANGER: [i32; 4] = [5, 3, 6, 5]
+/// Distance in king moves, and the king zone of each square as its owner sees it.
+const DISTANCE: [u8; 4096] = distance_table()
+const ZONE: [u8; 64] = zone_table()
+
+@overflow(wrap)
+priv fn distance_table() -> [u8; 4096] {
+    let out: [u8; 4096] = [0; 4096]
+    for i in 0..4096u64 {
+        let f: i64 = ((i >> 6) & 7).to_i64() - (i & 7).to_i64()
+        let r: i64 = (i >> 9).to_i64() - ((i >> 3) & 7).to_i64()
+        if f < 0 { f = -f }
+        if r < 0 { r = -r }
+        out[i] = (if f > r { f } else { r }).to_u8()
+    }
+    out
+}
+
+/// Corner, centre of the back rank, second rank, or further out.
+priv fn zone_table() -> [u8; 64] {
+    let out: [u8; 64] = [3; 64]
+    for f in 0..8u64 {
+        out[f] = if f < 2 || f > 5 { 0 } else { 1 }
+        out[8 + f] = 2
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn distance(a: u64, b: u64) -> u64 { DISTANCE[(a & 63) << 6 | (b & 63)].to_u64() }
+
+@inline(always)
+@overflow(wrap)
+priv fn beside(b: u64) -> u64 { ((b & ~FILE_A) >> 1) | ((b & ~FILE_H) << 1) }
+
+@inline(always)
+@overflow(wrap)
+priv fn forward(c: u64, b: u64) -> u64 { if c == 0 { b << 8 } else { b >> 8 } }
+
+/// Every square ahead of the set, as side `c` sees it, on the same files.
+@inline(always)
+@overflow(wrap)
+priv fn ahead(c: u64, b: u64) -> u64 {
+    let x = forward(c, b)
+    if c == 0 {
+        x |= x << 8
+        x |= x << 16
+        x | x << 32
+    } else {
+        x |= x >> 8
+        x |= x >> 16
+        x | x >> 32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edge(file: u64) -> u64 { if file > 3 { 7 - file } else { file } }
+
+/// Ranks 0 to `r` (below 7) as seen by side `c`.
+@inline(always)
+@overflow(wrap)
+priv fn ranks_up_to(c: u64, r: u64) -> u64 {
+    let white = (1 << (8 * (r + 1))) - 1
+    if c == 0 { white } else { white.swap_bytes() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mirror(king: u64) -> u64 { if king & 7 < 4 { 7 } else { 0 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn flank(file: u64) -> u64 {
+    if file < 3 { 0x0F0F0F0F0F0F0F0F } else { if file < 5 { CENTRE_FILES } else { 0xF0F0F0F0F0F0F0F0 } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rest(b: u64) -> u64 { b & (b - 1) }
+
+@inline(always)
+@overflow(wrap)
+priv fn count(b: u64) -> i64 { b.popcount().to_i64() }
+
+/// A running total: endgame in the high half, middlegame in the low half.
+@derive(Copy)
+priv struct Sum { v: i64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn Sum.add(mut s: Sum, term: u64, n: i64) { s.v += TERMS[term] * n }
+
+/// A piece-square weight and its correction for the king's zone.
+@inline(always)
+@overflow(wrap)
+priv fn Sum.add_board(mut s: Sum, at: u64, n: i64) { s.v += BOARDS[at] * n }
+
+@derive(Copy)
+priv struct PawnEntry {
+    key: u64
+    sum: i64
+    passed: [u64; 2]
+}
+
+@derive(Copy)
+priv struct MaterialEntry {
+    counts: u64
+    sum: i64
+}
+
+/// Scores positions, remembering the pawn and material terms of recent ones.
+pub struct Evaluator {
+    pawns: Vec<PawnEntry>
+    material: Vec<MaterialEntry>
+    /// Every square each side attacks in the last position scored.
+    reach: [u64; 2]
+}
+
+pub fn Evaluator.new() -> Evaluator {
+    Evaluator {
+        pawns: Vec.filled(16384, PawnEntry { key: 0, sum: 0, passed: [0; 2] })
+        material: Vec.filled(4096, MaterialEntry { counts: 0, sum: 0 })
+        reach: [0; 2]
+    }
+}
+
+/// First own pawn rank in front of a shelter square, as side `c` sees it, or 0.
+@inline(always)
+@overflow(wrap)
+priv fn nearest(c: u64, b: u64) -> u64 {
+    if b == 0 { 0 } else { if c == 0 { b.trailing_zeros() >> 3 } else { b.leading_zeros() >> 3 } }
+}
+
+/// Terms that depend only on the pawns and the two kings. Returns each side's passed pawns.
+@overflow(wrap)
+priv fn pawn_terms(p: Position, mut out: Sum) -> [u64; 2] {
+    let pawns: [u64; 2] = [p.of(0, PAWN), p.of(1, PAWN)]
+    let reach: [u64; 2] = [pawn_attacks(pawns[0], 0), pawn_attacks(pawns[1], 1)]
+    let kings: [u64; 2] = [p.king(0), p.king(1)]
+    let zones: [u64; 2] = [ZONE[kings[0] & 63].to_u64(), ZONE[(kings[1] ^ 56) & 63].to_u64()]
+    let passed: [u64; 2] = [0; 2]
+    for c in 0..2u64 {
+        let o = c ^ 1
+        let sign: i64 = 1 - 2 * c.to_i64()
+        let flip = 56 * c
+        let own_mirror = mirror(kings[c])
+        let enemy_mirror = mirror(kings[o])
+        let k = kings[c]
+        let mine = pawns[c]
+        let theirs = pawns[o]
+        out.add(OWN_PST + 320 + (k ^ flip ^ own_mirror), sign)
+
+        let files: u64 = 0
+        let b = mine
+        while b != 0 {
+            let sq = b.trailing_zeros() & 63
+            b = rest(b)
+            let bit: u64 = 1 << sq
+            let r = (sq ^ flip) >> 3
+            let f = sq & 7
+            files |= 1 << f
+            let near = sq ^ flip ^ own_mirror
+            let far = sq ^ flip ^ enemy_mirror
+            out.add_board(zones[c] * 320 + near, sign)
+            out.add_board(1280 + zones[o] * 320 + far, sign)
+            if near & 7 < 7 {
+                for d in 0..5u64 {
+                    // Ranks 1 to 6 are the only ones that hold pawns.
+                    let other = near + 1 + d * 8 - 16
+                    if other < 64 && (mine >> (other ^ flip ^ own_mirror)) & 1 != 0 { out.add(PAWN_BESIDE + near * 5 + d, sign) }
+                }
+            }
+            let front = bit
+            for d in 0..3u64 {
+                front = forward(c, front)
+                if front & theirs != 0 { out.add(PAWN_FACING + near * 6 + d, sign) }
+                let next = beside(front) & theirs
+                if next != 0 { out.add(PAWN_FACING + near * 6 + 3 + d, sign * count(next)) }
+            }
+            let lane = ahead(c, bit)
+            let sides = beside(FILE_A << f)
+            let opposed: u64 = if lane & theirs != 0 { 1 } else { 0 }
+            let isolated = sides & mine == 0
+            if lane & mine != 0 {
+                out.add(DOUBLED + (if isolated { 1 } else { 0 }), sign)
+            } else {
+                if opposed == 0 {
+                    let guards = beside(lane) & theirs
+                    if guards == 0 {
+                        passed[c] |= bit
+                        out.add(PASSED + r, sign)
+                        if r >= 3 {
+                            let stop = if c == 0 { sq + 8 } else { sq - 8 }
+                            out.add(PASSED_OWN_KING + (r - 3) * 8 + distance(k, stop), sign)
+                            out.add(PASSED_ENEMY_KING + (r - 3) * 8 + distance(kings[o], stop), sign)
+                        }
+                    } else {
+                        if (sides & mine & ~beside(lane)).popcount() >= guards.popcount() { out.add(CANDIDATE + r, sign) }
+                    }
+                }
+            }
+            if isolated {
+                out.add(ISOLATED + opposed * 4 + edge(f), sign)
+            } else {
+                if reach[c] & bit == 0 && sides & mine & ~beside(lane) == 0 && forward(c, bit) & (reach[o] | theirs) != 0 {
+                    out.add(BACKWARD + opposed, sign)
+                }
+            }
+            if reach[c] & bit != 0 { out.add(PAWN_GUARDED + r, sign) }
+            if beside(bit) & mine != 0 { out.add(PHALANX + r, sign) }
+        }
+        b = passed[c] & beside(passed[c] | forward(c, passed[c]))
+        while b != 0 {
+            out.add(CONNECTED_PASSED + ((b.trailing_zeros() ^ flip) >> 3), sign)
+            b = rest(b)
+        }
+        out.add(ISLANDS, sign * count(files & ~(files << 1)))
+
+        let kf = k & 7
+        let centre = if kf < 1 { 1 } else { if kf > 6 { 6 } else { kf } }
+        let from: u64 = 1 << (k & 56)
+        for f in centre - 1..centre + 2 {
+            let here = from << f
+            let front = ahead(c, here) | here
+            let own_rank = nearest(c, front & mine)
+            let their_rank = nearest(c, front & theirs)
+            let blocked: u64 = if own_rank != 0 && their_rank == own_rank + 1 { 1 } else { 0 }
+            out.add(SHELTER + edge(f) * 8 + own_rank, sign)
+            out.add(STORM + (blocked * 4 + edge(f)) * 8 + their_rank, sign)
+        }
+        let file = FILE_A << kf
+        if file & mine == 0 { out.add(KING_FILE + (if file & theirs == 0 { 1 } else { 0 }), sign) }
+        if (mine | theirs) & flank(kf) == 0 { out.add(KING_FILE + 2, sign) }
+        let least: u64 = if mine | theirs == 0 { 0 } else { 7 }
+        b = mine | theirs
+        while b != 0 {
+            let d = distance(b.trailing_zeros(), k)
+            if d < least { least = d }
+            b = rest(b)
+        }
+        out.add(KING_PAWN_DISTANCE + least, sign)
+    }
+    passed
+}
+
+/// Terms that depend only on how many pieces of each kind there are.
+@overflow(wrap)
+priv fn material_terms(p: Position, mut out: Sum) {
+    for c in 0..2u64 {
+        let sign: i64 = 1 - 2 * c.to_i64()
+        let pair = PAIRS
+        let versus = VERSUS
+        for i in 0..5u64 {
+            let n = count(p.of(c, i))
+            out.add(MATERIAL + i, sign * n)
+            for j in 0..i + 1 {
+                let x = if i == j { n * (n - 1) / 2 } else { n * count(p.of(c, j)) }
+                out.add(pair, sign * x)
+                pair += 1
+            }
+            for j in 0..i {
+                out.add(versus, sign * n * count(p.of(c ^ 1, j)))
+                versus += 1
+            }
+        }
+    }
+}
+
+/// What the piece terms gather for each side before threats and king danger are judged.
+@derive(Copy)
+priv struct Reach {
+    /// Squares attacked by each piece type, by anything, and at least twice.
+    by: [u64; 5]
+    all: u64
+    twice: u64
+    /// Attackers of the enemy king's zone: how much, and which piece types.
+    units: i64
+    attackers: u64
+}
+
+/// Everything about the position that `piece` and `side_terms` read.
+@derive(Copy)
+priv struct Scene {
+    occ: u64
+    pawns: [u64; 2]
+    pawn_reach: [u64; 2]
+    kings: [u64; 2]
+    rings: [u64; 2]
+    zones: [u64; 2]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn piece(p: Position, t: Tables, w: Scene, c: u64, kind: u64, area: u64, outposts: u64, mut h: Reach, mut out: Sum) {
+    let o = c ^ 1
+    let sign: i64 = 1 - 2 * c.to_i64()
+    let flip = 56 * c
+    let own = p.by_color[c]
+    let mine = w.pawns[c]
+    let near_base = w.zones[c] * 320 + kind * 64
+    let far_base = 1280 + w.zones[o] * 320 + kind * 64
+    let own_mirror = mirror(w.kings[c])
+    let enemy_mirror = mirror(w.kings[o])
+    let zone = (w.rings[o] | 1 << w.kings[o]) & ~w.pawn_reach[o]
+    let b = own & p.by_type[kind]
+    while b != 0 {
+        let sq = b.trailing_zeros() & 63
+        b = rest(b)
+        let bit: u64 = 1 << sq
+        // Sliders look through their own partners.
+        let att = if kind == KNIGHT { KNIGHT_ATT[sq] } else {
+            if kind == BISHOP { bishop_attacks(t, sq, w.occ ^ (own & p.by_type[QUEEN])) } else {
+                if kind == ROOK { rook_attacks(t, sq, w.occ ^ (own & (p.by_type[QUEEN] | p.by_type[ROOK]))) } else { queen_attacks(t, sq, w.occ) }
+            }
+        }
+        h.by[kind] |= att
+        h.twice |= h.all & att
+        h.all |= att
+        let hits = att & zone
+        if hits != 0 {
+            h.units += count(hits) + UNITS[kind].to_i64()
+            h.attackers |= 1 << (kind - 1)
+        }
+        let moves = (att & area).popcount()
+        out.add_board(near_base + (sq ^ flip ^ own_mirror), sign)
+        out.add_board(far_base + (sq ^ flip ^ enemy_mirror), sign)
+        out.add(MOBILITY + (kind - 1) * 28 + moves, sign)
+        out.add(KING_DISTANCE + (kind - 1) * 8 + distance(sq, w.kings[o]), sign)
+        if kind <= BISHOP {
+            let guarded = w.pawn_reach[c] & bit != 0
+            out.add(OWN_KING_DISTANCE + (kind - 1) * 8 + distance(sq, w.kings[c]), sign)
+            if guarded { out.add(MINOR_GUARDED + kind - 1, sign) }
+            if forward(c, bit) & mine != 0 { out.add(MINOR_BEHIND_PAWN + kind - 1, sign) }
+            if outposts & bit != 0 {
+                out.add(OUTPOST + (kind - 1) * 2 + (if guarded { 1 } else { 0 }), sign)
+            } else {
+                if kind == KNIGHT && att & outposts & w.pawn_reach[c] & ~own != 0 { out.add(OUTPOST_REACH, sign) }
+            }
+            if kind == BISHOP {
+                let same = mine & (if LIGHT & bit != 0 { LIGHT } else { ~LIGHT })
+                out.add(BISHOP_PAWNS + same.popcount(), sign)
+                out.add(BISHOP_FIXED_PAWNS + (same & forward(o, w.occ) & CENTRE_FILES).popcount(), sign)
+                if (bishop_attacks(t, sq, w.pawns[0] | w.pawns[1]) & 0x1818000000).popcount() >= 2 { out.add(LONG_DIAGONAL, sign) }
+            }
+        }
+        if kind == ROOK {
+            let file = FILE_A << (sq & 7)
+            let kf = w.kings[c] & 7
+            if file & mine == 0 {
+                out.add(if file & w.pawns[o] == 0 { ROOK_OPEN } else { ROOK_SEMI }, sign)
+            } else {
+                if moves <= 3 && (kf < 4) == (sq & 7 < kf) { out.add(ROOK_SHUT_IN, sign) }
+            }
+            if file & p.by_type[QUEEN] != 0 { out.add(ROOK_ON_QUEEN_FILE, sign) }
+            if (sq ^ flip) >> 3 == 6 && (w.kings[o] ^ flip) >> 3 >= 6 { out.add(ROOK_SEVENTH, sign) }
+        }
+    }
+}
+
+/// Threats, space, king danger and passed pawns of side `c`, given both sides' attacks.
+@inline(always)
+@overflow(wrap)
+priv fn side_terms(p: Position, t: Tables, w: Scene, c: u64, h: Reach, e: Reach, passed: u64, mut out: Sum) {
+    let o = c ^ 1
+    let sign: i64 = 1 - 2 * c.to_i64()
+    let flip = 56 * c
+    let own = p.by_color[c]
+    let enemy = p.by_color[o]
+    let mine = w.pawns[c]
+    let lost = w.pawn_reach[o]
+    // Squares where the enemy holds firm: guarded by a pawn, or by two against one.
+    let firm = lost | e.twice & ~h.twice
+    let minor = h.by[KNIGHT] | h.by[BISHOP]
+    let on_move = p.stm == c
+    let hanging = h.all & ~e.all
+    for v in 0..5u64 {
+        let targets = enemy & p.by_type[v]
+        if targets & h.all == 0 { continue }
+        if v > 0 {
+            let n = count(targets & w.pawn_reach[c])
+            if n != 0 {
+                out.add(THREAT_PAWN + v, sign * n)
+                if on_move { out.add(ON_MOVE_PAWN + v, sign * n) }
+            }
+        }
+        let a = targets & minor
+        if a != 0 {
+            out.add(THREAT_MINOR + v, sign * count(a & ~firm))
+            out.add(THREAT_MINOR + 5 + v, sign * count(a & firm))
+        }
+        a = targets & h.by[ROOK]
+        if a != 0 {
+            out.add(THREAT_ROOK + v, sign * count(a & ~firm))
+            out.add(THREAT_ROOK + 5 + v, sign * count(a & firm))
+        }
+        a = targets & h.by[QUEEN]
+        if a != 0 {
+            out.add(THREAT_QUEEN + v, sign * count(a & ~firm))
+            out.add(THREAT_QUEEN + 5 + v, sign * count(a & firm))
+        }
+        a = targets & hanging
+        if a != 0 {
+            out.add(HANGING + v, sign * count(a))
+            if on_move { out.add(ON_MOVE_HANGING + v, sign * count(a)) }
+        }
+    }
+    let loose = enemy & w.rings[c] & ~firm
+    if loose != 0 { out.add(THREAT_KING + (if rest(loose) != 0 { 1 } else { 0 }), sign) }
+    // Pawn pushes that would attack a piece from a square that is not simply lost.
+    let push = forward(c, mine) & ~w.occ
+    push |= forward(c, push & (if c == 0 { 0xFF0000 } else { 0xFF0000000000 })) & ~w.occ
+    push &= ~lost & (h.all | ~e.all)
+    let chased = pawn_attacks(push, c) & (enemy ^ w.pawns[o])
+    if chased != 0 { out.add(PUSH_THREAT, sign * count(chased)) }
+    out.add(RESTRICTED, sign * count(e.all & ~firm & h.all))
+    let their_queen = enemy & p.by_type[QUEEN]
+    if their_queen != 0 {
+        let q = their_queen.trailing_zeros() & 63
+        let free = ~(own | lost) & ~firm
+        let a = h.by[KNIGHT] & KNIGHT_ATT[q] & free
+        if a != 0 { out.add(QUEEN_CHASE, sign * count(a)) }
+        free &= h.twice
+        a = h.by[BISHOP] & bishop_attacks(t, q, w.occ) & free
+        if a != 0 { out.add(QUEEN_CHASE + 1, sign * count(a)) }
+        a = h.by[ROOK] & rook_attacks(t, q, w.occ) & free
+        if a != 0 { out.add(QUEEN_CHASE + 2, sign * count(a)) }
+    }
+    // Room behind the own pawns in the centre, worth more with more pieces to use it.
+    let home = (if c == 0 { 0xFFFFFF00 } else { 0x00FFFFFF00000000 }) & CENTRE_FILES
+    let room = count(home & ~mine & ~lost)
+    let army = count(own ^ mine) - 2
+    if army > 0 { out.add(SPACE, sign * (room * army / 4)) }
+
+    // King danger, from the attacker's side.
+    let k = w.kings[o] & 63
+    let zone = w.rings[o] | 1 << k
+    let soft = zone & h.all & ~e.twice & (~e.all | w.rings[o] | e.by[QUEEN])
+    let through = w.occ ^ their_queen
+    let diag = bishop_attacks(t, k, through)
+    let line = rook_attacks(t, k, through)
+    let safe = ~own & (~e.all | soft & h.twice)
+    let danger = h.units + 2 * count(soft)
+    let rough: i64 = 0
+    let lines: [u64; 4] = [KNIGHT_ATT[k], diag, line, diag | line]
+    for i in 0..4u64 {
+        let checks = h.by[i + 1] & lines[i] & ~own
+        if checks & safe != 0 {
+            out.add(SAFE_CHECK + i, sign)
+            danger += CHECK_DANGER[i].to_i64()
+            if on_move { out.add(ON_MOVE_CHECK, sign) }
+        } else {
+            if checks != 0 { rough += 1 }
+        }
+    }
+    if rough != 0 { out.add(UNSAFE_CHECK, sign * rough) }
+    if soft != 0 { out.add(DANGER_WEAK, sign * count(soft)) }
+    out.add(ATTACKERS + h.attackers, sign)
+    // Enemy pieces that shield their king from a line piece of ours.
+    let snipers = own & ((bishop_attacks(t, k, own) & (p.by_type[BISHOP] | p.by_type[QUEEN]))
+        | (rook_attacks(t, k, own) & (p.by_type[ROOK] | p.by_type[QUEEN])))
+    while snipers != 0 {
+        let mid = between(t, k, snipers.trailing_zeros()) & w.occ
+        snipers = rest(snipers)
+        if mid != 0 && rest(mid) == 0 && mid & enemy != 0 {
+            let v = p.kind_at(mid.trailing_zeros())
+            if v != PAWN { out.add(PINNED + v - 1, sign) }
+        }
+    }
+    let armed: u64 = if own & p.by_type[QUEEN] != 0 { DANGER + 6 } else { DANGER }
+    for i in 0..6u64 {
+        let over = danger - DANGER_KNOTS[i].to_i64()
+        if over <= 0 { break }
+        out.add(armed + i, sign * (if over > 60 { 60 } else { over }))
+    }
+    let camp = flank(k & 7) & (if o == 0 { 0x000000FFFFFFFFFF } else { 0xFFFFFFFFFF000000 })
+    out.add(FLANK, sign * (count(h.all & camp) + count(h.twice & camp)))
+    out.add(FLANK + 1, sign * count(e.all & camp))
+
+    let b = passed
+    while b != 0 {
+        let sq = b.trailing_zeros() & 63
+        b = rest(b)
+        let r = (sq ^ flip) >> 3
+        let bit: u64 = 1 << sq
+        let stop = forward(c, bit)
+        if stop & enemy != 0 {
+            out.add(PASSED_STOP_BLOCKED + r, sign)
+        } else {
+            if stop & own != 0 { out.add(PASSED_STOP_OWN + r, sign) }
+        }
+        if stop & e.all & ~h.all != 0 { out.add(PASSED_STOP_HIT + r, sign) }
+        if ahead(c, bit) & (w.occ | e.all) == 0 { out.add(PASSED_PATH_FREE + r, sign) }
+        let behind = rook_attacks(t, sq, w.occ) & ahead(o, bit) & p.by_type[ROOK]
+        if behind & own != 0 {
+            out.add(PASSED_ROOK_BEHIND, sign)
+        } else {
+            if behind != 0 { out.add(PASSED_ROOK_BEHIND + 1, sign) }
+        }
+        if enemy == w.pawns[o] | 1 << k { out.add(PASSED_NO_PIECES + r, sign) }
+    }
+}
+
+/// Terms that need the pieces. Returns every square each side attacks.
+@overflow(wrap)
+priv fn piece_terms(p: Position, t: Tables, passed: [u64; 2], mut out: Sum) -> [u64; 2] {
+    let pawns: [u64; 2] = [p.of(0, PAWN), p.of(1, PAWN)]
+    let kings: [u64; 2] = [p.king(0), p.king(1)]
+    let w = Scene {
+        occ: p.occ()
+        pawns
+        pawn_reach: [pawn_attacks(pawns[0], 0), pawn_attacks(pawns[1], 1)]
+        kings
+        rings: [KING_ATT[kings[0] & 63], KING_ATT[kings[1] & 63]]
+        zones: [ZONE[kings[0] & 63].to_u64(), ZONE[(kings[1] ^ 56) & 63].to_u64()]
+    }
+    let white = gather(p, t, w, 0, mut out)
+    let black = gather(p, t, w, 1, mut out)
+    side_terms(p, t, w, 0, white, black, passed[0], mut out)
+    side_terms(p, t, w, 1, black, white, passed[1], mut out)
+    out.add(TEMPO, if p.stm == 0 { 1 } else { -1 })
+    [white.all, black.all]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gather(p: Position, t: Tables, w: Scene, c: u64, mut out: Sum) -> Reach {
+    let o = c ^ 1
+    let mine = w.pawns[c]
+    let reach = w.pawn_reach[c]
+    let left = forward(c, (mine & ~FILE_A) >> 1)
+    let right = forward(c, (mine & ~FILE_H) << 1)
+    let h = Reach { by: [0; 5], all: reach | w.rings[c], twice: left & right | reach & w.rings[c], units: 0, attackers: 0 }
+    let stuck = mine & (forward(o, w.occ) | ranks_up_to(c, 2))
+    let area = ~(w.pawn_reach[o] | stuck | p.of(c, KING) | p.of(c, QUEEN))
+    // Squares no enemy pawn can ever attack.
+    let holes = ~pawn_attacks(ahead(o, w.pawns[o]) | w.pawns[o], o)
+    let outposts = holes & (if c == 0 { 0x0000FFFFFF000000 } else { 0x000000FFFFFF0000 })
+    piece(p, t, w, c, KNIGHT, area, outposts, mut h, mut out)
+    piece(p, t, w, c, BISHOP, area, outposts, mut h, mut out)
+    piece(p, t, w, c, ROOK, area, outposts, mut h, mut out)
+    piece(p, t, w, c, QUEEN, area, outposts, mut h, mut out)
+    let bishops = p.of(c, BISHOP)
+    if bishops & LIGHT != 0 && bishops & ~LIGHT != 0 { out.add(BISHOP_PAIR + mine.popcount(), 1 - 2 * c.to_i64()) }
+    h
+}
+
+/// Value of one side's pieces other than pawns, in pawns.
+@inline(always)
+@overflow(wrap)
+priv fn Position.army(p: Position, c: u64) -> i64 {
+    3 * count(p.by_color[c & 1] & (p.by_type[KNIGHT] | p.by_type[BISHOP])) + 5 * count(p.of(c, ROOK)) + 9 * count(p.of(c, QUEEN))
+}
+
+/// How much of the endgame score counts, out of 64, when the side ahead has trouble winning.
+@overflow(wrap)
+priv fn endgame_scale(p: Position, s: u64) -> i64 {
+    let mine = p.army(s)
+    let theirs = p.army(s ^ 1)
+    let pawns = count(p.of(s, PAWN))
+    if pawns == 0 && mine - theirs <= 3 { return if mine <= 3 { 0 } else { 14 } }
+    let bishops = p.by_type[BISHOP]
+    let scale: i64 = 48 + 5 * pawns
+    if bishops.popcount() == 2 && (bishops & p.by_color[0]).popcount() == 1 && (bishops & LIGHT).popcount() == 1 {
+        if mine == 3 && theirs == 3 { return 32 }
+        scale = 44 + 3 * pawns
+    }
+    if scale > 64 { 64 } else { scale }
+}
+
+/// Handcrafted score in centipawns from white's side.
+@overflow(wrap)
+pub fn Evaluator.white(mut v: Evaluator, p: Position, t: Tables) -> i32 {
+    let kings = p.king(0) * 64 + p.king(1) + 1
+    let key = p.pawn_key ^ kings * 0x9E3779B97F4A7C15
+    let at = (key >> 32) & 16383
+    let known = v.pawns[at]
+    if known.key != key {
+        let sum = Sum { v: 0 }
+        let passed = pawn_terms(p, mut sum)
+        known = PawnEntry { key, sum: sum.v, passed }
+        v.pawns[at] = known
+    }
+    // Four bits a count; the marker bit keeps bare kings apart from an empty slot.
+    let counts: u64 = 1
+    for c in 0..2u64 {
+        for k in 0..5u64 { counts = counts << 4 | p.of(c, k).popcount() }
+    }
+    let slot = counts * 0x9E3779B97F4A7C15 >> 52
+    let material = v.material[slot]
+    if material.counts != counts {
+        let sum = Sum { v: 0 }
+        material_terms(p, mut sum)
+        material = MaterialEntry { counts, sum: sum.v }
+        v.material[slot] = material
+    }
+    let sum = Sum { v: known.sum + material.sum }
+    v.reach = piece_terms(p, t, known.passed, mut sum)
+
+    let mg: i64 = sum.v.to_i32().to_i64()
+    let eg: i64 = (sum.v - mg) >> 32
+    let units = count(p.by_type[KNIGHT] | p.by_type[BISHOP]) + 2 * count(p.by_type[ROOK]) + 4 * count(p.by_type[QUEEN])
+    if units > 24 { units = 24 }
+    eg = eg * endgame_scale(p, if eg > 0 { 0 } else { 1 }) / 64
+    ((mg * units + eg * (24 - units)) / 384).to_i32()
+}

@@ -1,0 +1,267 @@
+// Move generation in stages: captures and promotions first, quiet moves only when asked for.
+// The generators write pseudo-legal moves; `NodeInfo` tells which of those are legal.
+namespace sanguine
+
+/// King-safety facts about a position, worked out once per node.
+@derive(Copy)
+pub struct NodeInfo {
+    checkers: u64
+    /// Own pieces that alone shield their king from an enemy slider.
+    pinned: u64
+    king: u64
+    /// Where a move other than the king's must land: anywhere, or on the checking line.
+    target: u64
+}
+
+@inline
+@overflow(wrap)
+pub fn NodeInfo.of(p: Position, t: Tables) -> NodeInfo {
+    let k = p.king(p.stm)
+    let c = p.checkers
+    let target = if c == 0 { ALL } else { if c & (c - 1) == 0 { c | between(t, k, c.trailing_zeros()) } else { 0 } }
+    let them = p.stm ^ 1
+    let occ = p.occ()
+    let snipers = p.by_color[them & 1] & ((rook_attacks(t, k, 0) & (p.by_type[ROOK] | p.by_type[QUEEN]))
+        | (bishop_attacks(t, k, 0) & (p.by_type[BISHOP] | p.by_type[QUEEN])))
+    let pinned: u64 = 0
+    while snipers != 0 {
+        let mid = between(t, k, snipers.trailing_zeros()) & occ
+        snipers &= snipers - 1
+        if mid & (mid - 1) == 0 { pinned |= mid }
+    }
+    NodeInfo { checkers: c, pinned: pinned & p.by_color[p.stm & 1], king: k, target }
+}
+
+/// Whether the pseudo-legal move `m` leaves the own king safe.
+@inline
+@overflow(wrap)
+pub fn NodeInfo.legal(f: NodeInfo, p: Position, t: Tables, m: u16) -> bool {
+    let from = mv_from(m)
+    let to = mv_to(m)
+    let kind = mv_kind(m)
+    let enemy = p.by_color[(p.stm ^ 1) & 1]
+    if from == f.king {
+        // Castling is generated only when its whole path is safe.
+        return kind == CASTLE_K || kind == CASTLE_Q || p.attackers(t, to, p.occ() ^ (1 << from)) & enemy == 0
+    }
+    if kind == EN_PASSANT {
+        // Two pawns leave the board's lines at once, so look at the king afresh.
+        let gone: u64 = 1 << (to ^ 8)
+        let occ = (p.occ() ^ (1 << from) ^ gone) | (1 << to)
+        return p.attackers(t, f.king, occ) & enemy & ~gone == 0
+    }
+    (f.target >> to) & 1 != 0
+        && ((f.pinned >> from) & 1 == 0
+            || (between(t, f.king, to) >> from) & 1 != 0
+            || (between(t, f.king, from) >> to) & 1 != 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put(mut out: [u16], mut n: u64, m: u16) {
+    out[n] = m
+    n += 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_each(mut out: [u16], mut n: u64, from: u64, targets: u64, kind: u64) {
+    let b = targets
+    while b != 0 {
+        put(mut out, mut n, mv(from, b.trailing_zeros(), kind))
+        b &= b - 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_promotions(mut out: [u16], mut n: u64, from: u64, to: u64, kind: u64) {
+    for k in 0..4u64 { put(mut out, mut n, mv(from, to, kind | PROMOTE | (3 - k))) }
+}
+
+/// Moves of every piece but pawns to `to`, and of the king to `king_to`.
+@inline(always)
+@overflow(wrap)
+priv fn put_pieces(p: Position, t: Tables, mut out: [u16], mut n: u64, to: u64, king_to: u64, kind: u64) {
+    let own = p.by_color[p.stm & 1]
+    let occ = p.occ()
+    let b = own & p.by_type[KNIGHT]
+    while b != 0 {
+        let s = b.trailing_zeros() & 63
+        b &= b - 1
+        put_each(mut out, mut n, s, KNIGHT_ATT[s] & to, kind)
+    }
+    b = own & p.by_type[BISHOP]
+    while b != 0 {
+        let s = b.trailing_zeros()
+        b &= b - 1
+        put_each(mut out, mut n, s, bishop_attacks(t, s, occ) & to, kind)
+    }
+    b = own & p.by_type[ROOK]
+    while b != 0 {
+        let s = b.trailing_zeros()
+        b &= b - 1
+        put_each(mut out, mut n, s, rook_attacks(t, s, occ) & to, kind)
+    }
+    b = own & p.by_type[QUEEN]
+    while b != 0 {
+        let s = b.trailing_zeros()
+        b &= b - 1
+        put_each(mut out, mut n, s, queen_attacks(t, s, occ) & to, kind)
+    }
+    let k = p.king(p.stm)
+    put_each(mut out, mut n, k, KING_ATT[k] & king_to, kind)
+}
+
+/// Writes captures and promotions to `out` from place `at` on and returns the place after the
+/// last. `target` limits every move but the king's and en passant.
+@overflow(wrap)
+pub fn Position.noisy_moves(p: Position, t: Tables, target: u64, mut out: [u16], at: u64) -> u64 {
+    let n = at
+    let us = p.stm
+    let enemy = p.by_color[(us ^ 1) & 1]
+    let last = if us == 0 { RANK_8 } else { RANK_1 }
+    let b = p.of(us, PAWN)
+    while b != 0 {
+        let s = b.trailing_zeros()
+        b &= b - 1
+        let hits = pawn_attacks(1 << s, us)
+        let c = hits & enemy & target
+        while c != 0 {
+            let to = c.trailing_zeros()
+            c &= c - 1
+            if (last >> to) & 1 != 0 { put_promotions(mut out, mut n, s, to, CAPTURE) } else { put(mut out, mut n, mv(s, to, CAPTURE)) }
+        }
+        if p.ep != NO_SQ && (hits >> (p.ep & 63).to_u64()) & 1 != 0 { put(mut out, mut n, mv(s, p.ep.to_u64(), EN_PASSANT)) }
+        let one: u64 = if us == 0 { s + 8 } else { s - 8 }
+        if ((last & ~p.occ() & target) >> one) & 1 != 0 { put_promotions(mut out, mut n, s, one, QUIET) }
+    }
+    put_pieces(p, t, mut out, mut n, enemy & target, enemy, CAPTURE)
+    n
+}
+
+/// Writes moves that neither capture nor promote, in the same way.
+@overflow(wrap)
+pub fn Position.quiet_moves(p: Position, t: Tables, target: u64, in_check: bool, mut out: [u16], at: u64) -> u64 {
+    let n = at
+    let us = p.stm
+    let empty = ~p.occ()
+    let pawns = p.of(us, PAWN)
+    let (one, two) = if us == 0 {
+        let a = (pawns << 8) & empty & ~RANK_8
+        (a, ((a & 0xFF0000) << 8) & empty)
+    } else {
+        let a = (pawns >> 8) & empty & ~RANK_1
+        (a, ((a & 0xFF0000000000) >> 8) & empty)
+    }
+    one &= target
+    two &= target
+    while one != 0 {
+        let to = one.trailing_zeros()
+        one &= one - 1
+        put(mut out, mut n, mv(if us == 0 { to - 8 } else { to + 8 }, to, QUIET))
+    }
+    while two != 0 {
+        let to = two.trailing_zeros()
+        two &= two - 1
+        put(mut out, mut n, mv(to ^ 16, to, DOUBLE))
+    }
+    put_pieces(p, t, mut out, mut n, empty & target, empty, QUIET)
+    if !in_check {
+        if p.may_castle(t, CASTLE_K) { put(mut out, mut n, mv(us * 56 + 4, us * 56 + 6, CASTLE_K)) }
+        if p.may_castle(t, CASTLE_Q) { put(mut out, mut n, mv(us * 56 + 4, us * 56 + 2, CASTLE_Q)) }
+    }
+    n
+}
+
+/// Whether the side to move, not in check, may castle on the given side.
+@inline
+@overflow(wrap)
+priv fn Position.may_castle(p: Position, t: Tables, kind: u64) -> bool {
+    let us = p.stm
+    let k = us * 56 + 4
+    let occ = p.occ()
+    let enemy = p.by_color[(us ^ 1) & 1]
+    let rights = p.castling.to_u64() >> (us * 2)
+    if kind == CASTLE_K {
+        rights & 1 != 0 && occ & (0x60 << (us * 56)) == 0
+            && p.attackers(t, k + 1, occ) & enemy == 0 && p.attackers(t, k + 2, occ) & enemy == 0
+    } else {
+        rights & 2 != 0 && occ & (0x0E << (us * 56)) == 0
+            && p.attackers(t, k - 1, occ) & enemy == 0 && p.attackers(t, k - 2, occ) & enemy == 0
+    }
+}
+
+/// Could `m`, taken from a table, have been generated in this position?
+@overflow(wrap)
+pub fn Position.is_pseudo_legal(p: Position, t: Tables, m: u16) -> bool {
+    let us = p.stm
+    let from = mv_from(m)
+    let to = mv_to(m)
+    let kind = mv_kind(m)
+    let v = p.board[from]
+    if v == EMPTY || (v >> 3).to_u64() != us { return false }
+    let occ = p.occ()
+    if kind == CASTLE_K || kind == CASTLE_Q {
+        return p.checkers == 0 && from == us * 56 + 4 && to == (if kind == CASTLE_K { from + 2 } else { from - 2 }) && p.may_castle(t, kind)
+    }
+    let full = (occ >> to) & 1 != 0
+    let takes = (p.by_color[(us ^ 1) & 1] >> to) & 1 != 0
+    let piece = (v & 7).to_u64()
+    if piece == PAWN {
+        let last = (to >> 3) == (if us == 0 { 7 } else { 0 })
+        if last != is_promo(m) { return false }
+        let hits = (pawn_attacks(1 << from, us) >> to) & 1 != 0
+        if kind == EN_PASSANT { return p.ep.to_u64() == to && hits }
+        if is_capture(m) { return takes && hits }
+        let step: u64 = if us == 0 { from + 8 } else { from - 8 }
+        if kind == DOUBLE {
+            let two: u64 = if us == 0 { from + 16 } else { from - 16 }
+            return (from >> 3) == (if us == 0 { 1 } else { 6 }) && to == two && ((occ >> step) | (occ >> to)) & 1 == 0
+        }
+        return step == to && !full
+    }
+    let hits = if piece == KNIGHT { KNIGHT_ATT[from] } else {
+        if piece == BISHOP { bishop_attacks(t, from, occ) } else {
+            if piece == ROOK { rook_attacks(t, from, occ) } else {
+                if piece == QUEEN { queen_attacks(t, from, occ) } else { KING_ATT[from] }
+            }
+        }
+    }
+    (hits >> to) & 1 != 0 && (if kind == QUIET { !full } else { kind == CAPTURE && takes })
+}
+
+/// All legal moves.
+pub fn Position.legal_moves(p: Position, t: Tables) -> Vec<u16> {
+    let all: [u16; 256] = [0; 256]
+    let f = NodeInfo.of(p, t)
+    let n = p.noisy_moves(t, f.target, mut all, 0)
+    n = p.quiet_moves(t, f.target, f.checkers != 0, mut all, n)
+    let out: Vec<u16> = []
+    for i in 0..n {
+        if f.legal(p, t, all[i]) { out.push(all[i]) }
+    }
+    move out
+}
+
+/// Leaf count of the legal move tree, the standard check of a move generator.
+pub fn perft(p: Position, t: Tables, depth: u64) -> u64 {
+    if depth == 0 { return 1 }
+    let all: [u16; 256] = [0; 256]
+    let f = NodeInfo.of(p, t)
+    let n = p.noisy_moves(t, f.target, mut all, 0)
+    n = p.quiet_moves(t, f.target, f.checkers != 0, mut all, n)
+    let total: u64 = 0
+    for i in 0..n {
+        if f.legal(p, t, all[i]) { total += if depth == 1 { 1 } else { perft(p.after(t, all[i]), t, depth - 1) } }
+    }
+    total
+}
+
+/// The legal move written as `text` (such as `e2e4` or `e7e8q`).
+pub fn Position.parse_move(p: Position, t: Tables, text: str) -> Option<u16> {
+    for m in p.legal_moves(t) {
+        if move_text(m) == text { return .Some(m) }
+    }
+    .None
+}
