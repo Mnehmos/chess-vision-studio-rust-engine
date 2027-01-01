@@ -96,16 +96,30 @@ fn a_prior_search_cannot_alter_a_cold_result() {
 #[test]
 fn warm_carries_the_transposition_table_forward() {
     // Same position, same node budget, back to back under warm isolation. The second warm
-    // search reuses the aged TT, so within the identical budget it reaches at least as deep
-    // as the first (in practice strictly deeper) — proof that warm state actually carries.
-    let out = serve(&[go("warm"), go("warm")]);
-    assert_eq!(out.len(), 2);
-    let d1 = out[0]["depth"].as_u64().unwrap();
-    let d2 = out[1]["depth"].as_u64().unwrap();
+    // search reuses the aged TT, so the identical budget takes it deeper: proof that warm state
+    // actually carries. One position can go the other way, so the gain is over several.
+    let fens = [
+        FEN,
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+        "rnbqkb1r/pp2pppp/3p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R b KQkq - 2 5",
+    ];
+    let (mut first, mut second) = (0, 0);
+    for fen in fens {
+        let mut request = go("warm");
+        request["fen"] = fen.into();
+        let out = serve(&[request.clone(), request]);
+        assert_eq!(out.len(), 2);
+        first += out[0]["depth"].as_u64().unwrap();
+        second += out[1]["depth"].as_u64().unwrap();
+        assert_eq!(out[1]["diagnostic"]["isolation"], "warm");
+        assert_eq!(out[1]["diagnostic"]["consumedNodes"].as_u64().unwrap(), BUDGET);
+    }
+    println!("depths: first={first} second={second}");
     assert!(
-        d2 >= d1,
-        "warm reuse must not lose depth at a fixed budget: first={d1} second={d2}"
+        second > first,
+        "warm reuse must gain depth at a fixed budget: first={first} second={second}"
     );
-    assert_eq!(out[1]["diagnostic"]["isolation"], "warm");
-    assert_eq!(out[1]["diagnostic"]["consumedNodes"].as_u64().unwrap(), BUDGET);
 }

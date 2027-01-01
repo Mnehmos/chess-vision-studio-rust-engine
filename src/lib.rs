@@ -20,6 +20,7 @@
 pub mod attacks;
 pub mod eval;
 pub mod facts;
+mod huge;
 pub mod movegen;
 pub mod perft;
 pub mod position;

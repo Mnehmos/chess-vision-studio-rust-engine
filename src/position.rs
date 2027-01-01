@@ -358,6 +358,11 @@ impl Position {
         let color = if v < 8 { Color::White } else { Color::Black };
         Some((color, Piece::ALL[(v & 7) as usize]))
     }
+    /// color * 8 + piece on each square, or 255.
+    #[inline]
+    pub(crate) fn squares(&self) -> &[u8; 64] {
+        &self.board
+    }
     #[inline]
     fn clear_castle_for_square(&mut self, sq: u8) {
         // Any move FROM or TO a corner clears that corner's castling right

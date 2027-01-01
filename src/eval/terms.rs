@@ -101,32 +101,39 @@ layout! {
 const DANGER_KNOTS: [i32; 6] = [0, 6, 12, 18, 26, 36];
 
 static RAW: &[u8] = include_bytes!("terms.bin");
+/// The same terms fitted once more with the small net's output added.
+static NET_RAW: &[u8] = include_bytes!("terms-net.bin");
 
 /// Weights in 1/16 centipawn: endgame in the high half, middlegame in the low half.
-static WEIGHTS: [i64; TERMS] = {
-    assert!(RAW.len() == TERMS * 4);
+/// Without the small net, and with it.
+static WEIGHTS: [[i64; TERMS]; 2] = [unpack(RAW), unpack(NET_RAW)];
+
+const fn unpack(raw: &[u8]) -> [i64; TERMS] {
+    assert!(raw.len() == TERMS * 4);
     let mut out = [0; TERMS];
     let mut i = 0;
     while i < TERMS {
-        let mg = i16::from_le_bytes([RAW[i * 4], RAW[i * 4 + 1]]) as i64;
-        let eg = i16::from_le_bytes([RAW[i * 4 + 2], RAW[i * 4 + 3]]) as i64;
+        let mg = i16::from_le_bytes([raw[i * 4], raw[i * 4 + 1]]) as i64;
+        let eg = i16::from_le_bytes([raw[i * 4 + 2], raw[i * 4 + 3]]) as i64;
         out[i] = (eg << 32) + mg;
         i += 1;
     }
     out
-};
+}
 
 /// The two zone tables with the plain boards already added.
-static BOARDS: [i64; 2 * 4 * 320] = {
+static BOARDS: [[i64; 2 * 4 * 320]; 2] = [boards(&WEIGHTS[0]), boards(&WEIGHTS[1])];
+
+const fn boards(weights: &[i64; TERMS]) -> [i64; 2 * 4 * 320] {
     let mut out = [0; 2 * 4 * 320];
     let mut i = 0;
     while i < 4 * 320 {
-        out[i] = WEIGHTS[OWN_ZONE + i] + WEIGHTS[OWN_PST + i % 320];
-        out[4 * 320 + i] = WEIGHTS[ENEMY_ZONE + i] + WEIGHTS[ENEMY_PST + i % 320];
+        out[i] = weights[OWN_ZONE + i] + weights[OWN_PST + i % 320];
+        out[4 * 320 + i] = weights[ENEMY_ZONE + i] + weights[ENEMY_PST + i % 320];
         i += 1;
     }
     out
-};
+}
 
 const FILE_A: u64 = 0x0101_0101_0101_0101;
 const FILE_H: u64 = FILE_A << 7;
@@ -383,8 +390,8 @@ fn trace_material(pos: &Position, out: &mut impl Sink) {
     }
 }
 
-/// Terms that need the pieces.
-fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
+/// Terms that need the pieces. Returns every square each side attacks.
+fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) -> [u64; 2] {
     let p = &pos.pieces;
     let pawns = [p[0][0], p[1][0]];
     let reach = [pawn_reach(0, pawns[0]), pawn_reach(1, pawns[1])];
@@ -634,6 +641,29 @@ fn trace_pieces(pos: &Position, passed: [u64; 2], out: &mut impl Sink) {
         }
     }
     out.add(TEMPO, if pos.stm == Color::White { 1 } else { -1 });
+    all
+}
+
+/// Every square each side attacks. Line pieces look through their own partners.
+#[inline]
+pub fn reach(pos: &Position) -> [u64; 2] {
+    [0, 1].map(|c| {
+        let p = &pos.pieces[c];
+        let mut all = pawn_reach(c, p[0]) | king_attacks(p[5].trailing_zeros() as u8);
+        for sq in squares(p[1]) {
+            all |= knight_attacks(sq as u8);
+        }
+        for sq in squares(p[2]) {
+            all |= bishop_attacks(sq as u8, pos.all ^ p[4]);
+        }
+        for sq in squares(p[3]) {
+            all |= rook_attacks(sq as u8, pos.all ^ p[4] ^ p[3]);
+        }
+        for sq in squares(p[4]) {
+            all |= bishop_attacks(sq as u8, pos.all) | rook_attacks(sq as u8, pos.all);
+        }
+        all
+    })
 }
 
 /// Every term of the position.
@@ -665,18 +695,18 @@ pub fn endgame_scale(pos: &Position, white_ahead: bool) -> i32 {
     (48 + 5 * pawns).min(64)
 }
 
-struct Sum(i64);
+struct Sum<const NET: usize>(i64);
 
-impl Sink for Sum {
+impl<const NET: usize> Sink for Sum<NET> {
     #[inline(always)]
     fn add(&mut self, term: usize, count: i32) {
         debug_assert!(term < TERMS);
-        self.0 += WEIGHTS[term] * count as i64;
+        self.0 += WEIGHTS[NET][term] * count as i64;
     }
 
     #[inline(always)]
     fn add_pair(&mut self, _: usize, zoned: usize, count: i32) {
-        self.0 += BOARDS[zoned - OWN_ZONE] * count as i64;
+        self.0 += BOARDS[NET][zoned - OWN_ZONE] * count as i64;
     }
 }
 
@@ -695,6 +725,8 @@ pub struct Evaluator {
     pawns: Vec<Remembered>,
     /// (piece counts, sum)
     material: Vec<(u64, i64)>,
+    /// Every square each side attacks in the last position scored.
+    pub reach: [u64; 2],
 }
 
 impl Default for Evaluator {
@@ -702,6 +734,7 @@ impl Default for Evaluator {
         Evaluator {
             pawns: vec![Remembered::default(); PAWN_CACHE],
             material: vec![(0, 0); MATERIAL_CACHE],
+            reach: [0; 2],
         }
     }
 }
@@ -709,11 +742,22 @@ impl Default for Evaluator {
 impl Evaluator {
     /// Centipawns from White's side.
     pub fn white(&mut self, pos: &Position) -> i32 {
+        self.score::<0>(pos)
+    }
+
+    /// The same with the weights that go with the small net. One evaluator must only ever be
+    /// used for this or for `white`, because it remembers sums.
+    pub fn white_for_net(&mut self, pos: &Position) -> i32 {
+        self.score::<1>(pos)
+    }
+
+    #[inline(always)]
+    fn score<const NET: usize>(&mut self, pos: &Position) -> i32 {
         let kings = pos.king_sq(Color::White) as u64 * 64 + pos.king_sq(Color::Black) as u64 + 1;
         let key = pos.pawn_key ^ kings.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let slot = &mut self.pawns[(key >> 32) as usize & (PAWN_CACHE - 1)];
         if slot.key != key {
-            let mut sum = Sum(0);
+            let mut sum = Sum::<NET>(0);
             let passed = trace_pawns(pos, &mut sum);
             *slot = Remembered { key, sum: sum.0, passed };
         }
@@ -723,19 +767,19 @@ impl Evaluator {
         let at = counts.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52;
         let known = &mut self.material[at as usize & (MATERIAL_CACHE - 1)];
         if known.0 != counts {
-            let mut sum = Sum(0);
+            let mut sum = Sum::<NET>(0);
             trace_material(pos, &mut sum);
             *known = (counts, sum.0);
         }
-        let mut sum = Sum(slot.sum + known.1);
-        trace_pieces(pos, slot.passed, &mut sum);
-        let mg = sum.0 as i32;
-        let eg = ((sum.0 - mg as i64) >> 32) as i32;
-        blend(pos, mg, eg)
+        let mut sum = Sum::<NET>(slot.sum + known.1);
+        self.reach = trace_pieces(pos, slot.passed, &mut sum);
+        blend(pos, sum.0)
     }
 }
 
-fn blend(pos: &Position, mg: i32, eg: i32) -> i32 {
+fn blend(pos: &Position, sum: i64) -> i32 {
+    let mg = sum as i32;
+    let eg = ((sum - mg as i64) >> 32) as i32;
     let units = phase_units(pos);
     let eg = eg as i64 * endgame_scale(pos, eg > 0) as i64 / 64;
     ((mg as i64 * units as i64 + eg * (24 - units) as i64) / (24 * 16)) as i32
@@ -800,7 +844,7 @@ mod tests {
                 eg += n * i16::from_le_bytes([RAW[i * 4 + 2], RAW[i * 4 + 3]]) as i32;
             }
             for _ in 0..2 {
-                assert_eq!(e.white(&pos), blend(&pos, mg, eg), "{fen}");
+                assert_eq!(e.white(&pos), blend(&pos, ((eg as i64) << 32) + mg as i64), "{fen}");
             }
         }
     }
