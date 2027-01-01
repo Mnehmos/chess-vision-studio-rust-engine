@@ -1,15 +1,15 @@
 # Training the small net
 
 `netfit` trains the net in `src/eval/net.bin`, which the no-net search (`src/search/nonet.rs`)
-adds to its handcrafted evaluation. It learns only from this engine's own games. `--no-small-net`
+adds to its handcrafted evaluation (`src/eval/terms-net.bin`). It learns only from this engine's own games. `--no-small-net`
 turns the net off and leaves the no-net engine as it was.
 
 One turn of the loop, on 4 threads:
 
 ```bash
-# 1. Games of the current engine. Each run gives about 250,000 usable positions in 2 minutes.
+# 1. Games of the current engine. Each run gives about 250,000 usable positions in under a minute.
 cargo build --release --bin selfplay
-target/release/selfplay --games 4000 --nodes 1500 --log-moves --threads 4 --seed 1 --out games-1.jsonl
+target/release/selfplay --games 4000 --nodes 700 --log-moves --threads 4 --seed 1 --out games-1.jsonl
 
 # 2. A net on all the games so far, a few minutes.
 cd fit/netfit && cargo build --release
@@ -23,10 +23,28 @@ A net is worth trying when its held-out loss is lower than the old net's **on th
 To get the old net's, run with `--epochs 0 --from OLD.net.raw` and read the `start` line. The held-out
 games are chosen by line number, so they stay held out as files are added.
 
+`netfit check new.net games-*.jsonl` gives the held-out loss as the engine's own code computes it. Run
+it after any change to `src/eval/net.rs`: it should match what training printed to about 0.0001.
+
 What the options do:
 
 - `--base 1`: learn a correction to the handcrafted evaluation, not a whole evaluation.
 - `--mix 0 --mix-end 0.3`: learn from the search's scores first and phase in the game's result.
 - `--hidden`: 128 units. The engine reads the size from the file.
+- `--from OUT.net.raw`: go on from an earlier net.
+- `--decay`: shrink what each input weight does not share with the other king zones and piece states.
+- `--rows FILE --soft 0.7`: learn from other nets as well, as below.
+
+## Teaching
+
+A net also learns from better but slower nets. Their mean answer becomes part of the target:
+
+```bash
+target/release/netfit teach taught.rows A.net,B.net games-*.jsonl
+target/release/netfit new.net --hidden 128 --base 1 --epochs 4 --rows taught.rows --soft 0.7 games-*.jsonl
+```
+
+The rows take about 80 bytes a position of disk and memory. The games are still named in the second
+command because the held-out positions come from them. Results: [kaizen-net](../../benchmarks/loop/kaizen-net/README.md).
 
 The build uses `target-cpu=native`, so a program built on one machine may not run on another.
