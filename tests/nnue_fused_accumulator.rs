@@ -16,7 +16,10 @@ fn model(hidden: usize) -> Nnue {
     let w1: Vec<Vec<f32>> = (0..768).map(|_| (0..hidden).map(|_| value()).collect()).collect();
     let b1: Vec<f32> = (0..hidden).map(|_| value()).collect();
     let w2: Vec<f32> = (0..hidden).map(|_| value()).collect();
-    let path = ModelFile(std::env::temp_dir().join(format!("cvs-fused-{}-{hidden}.json", std::process::id())));
+    // Tests run at the same time in one process, so each model needs a file of its own.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = ModelFile(std::env::temp_dir().join(format!("cvs-fused-{}-{number}.json", std::process::id())));
     std::fs::write(&path.0, serde_json::to_vec(&serde_json::json!({
         "hidden": hidden, "outputScaleCp": 400.0, "w1": w1, "b1": b1, "w2": w2, "b2": 0.1,
     })).unwrap()).unwrap();

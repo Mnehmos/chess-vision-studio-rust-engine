@@ -7,7 +7,7 @@
 use super::{SearchIteration, SearchOptions, SearchResult, SearchResultSource, SearchTermination};
 use super::{RootScope, Telemetry, MATE_SCORE};
 use crate::eval::net::{Views, NET};
-use crate::eval::terms::Evaluator;
+use crate::eval::terms::{self, Evaluator};
 use crate::attacks::{
     bishop_attacks, is_square_attacked, king_attacks, knight_attacks, pawn_attacks, rook_attacks,
 };
@@ -93,6 +93,7 @@ impl Table {
     fn new(megabytes: usize) -> Table {
         let clusters = megabytes << 14;
         let words = vec![0u64; clusters * CLUSTER * 2 + 8];
+        crate::huge::advise(words.as_ptr(), words.len());
         let offset = (64 - words.as_ptr() as usize % 64) % 64 / 8;
         Table { words, offset, clusters: clusters as u64 }
     }
@@ -296,12 +297,10 @@ impl Picker {
         if at >= len {
             return None;
         }
-        let mut best = at;
-        for i in at + 1..len {
-            if self.scores[i] > self.scores[best] {
-                best = i;
-            }
-        }
+        // The first of the best, in two passes that the compiler turns into wide instructions.
+        let left = &self.scores[at..len];
+        let top = left.iter().fold(i32::MIN, |a, &s| a.max(s));
+        let best = at + left.iter().position(|&s| s == top).unwrap_or(0);
         self.list.as_mut_slice().swap(at, best);
         self.scores.swap(at, best);
         self.next += 1;
@@ -479,15 +478,16 @@ impl NoNet {
 
     // ── evaluation ───────────────────────────────────────────────────────────
 
-    fn evaluate(&mut self, pos: &Position) -> i32 {
-        let (mut v, adds) = match &mut self.views {
-            Some(views) => (views.evaluate(&NET, pos), NET.adds),
-            None => (0, true),
+    fn evaluate(&mut self, pos: &Position, ply: usize) -> i32 {
+        let own = |white: i32| if pos.stm == Color::White { white } else { -white };
+        let v = match &mut self.views {
+            None => own(self.evaluator.white(pos)),
+            Some(views) if NET.adds => {
+                let v = own(self.evaluator.white_for_net(pos));
+                v + views.evaluate(&NET, pos, self.evaluator.reach, ply)
+            }
+            Some(views) => views.evaluate(&NET, pos, terms::reach(pos), ply),
         };
-        if adds {
-            let white = self.evaluator.white(pos);
-            v += if pos.stm == Color::White { white } else { -white };
-        }
         // Advantages count for more while there is material left to win with.
         let men = |t: usize| (pos.pieces[0][t] | pos.pieces[1][t]).count_ones() as i32;
         let material = men(0) + 3 * (men(1) + men(2)) + 5 * men(3) + 9 * men(4);
@@ -788,7 +788,7 @@ impl NoNet {
                 return 0;
             }
             if ply >= MAX_PLY - 1 {
-                return self.evaluate(pos);
+                return self.evaluate(pos, ply);
             }
             alpha = alpha.max(ply as i32 - MATE);
             beta = beta.min(MATE - 1 - ply as i32);
@@ -841,7 +841,7 @@ impl NoNet {
         if !in_check {
             raw = match hit {
                 Some(h) if h.eval != NO_EVAL => h.eval,
-                _ => self.evaluate(pos),
+                _ => self.evaluate(pos, ply),
             };
             let eval = (raw + correction).clamp(-EVAL_LIMIT, EVAL_LIMIT);
             self.at(ply).eval = eval;
@@ -1262,7 +1262,7 @@ impl NoNet {
             return 0;
         }
         if ply >= MAX_PLY - 1 {
-            return self.evaluate(pos);
+            return self.evaluate(pos, ply);
         }
         let key = pos.hash;
         let hit = self.table.probe(key, ply);
@@ -1286,7 +1286,7 @@ impl NoNet {
         if !in_check {
             raw = match hit {
                 Some(h) if h.eval != NO_EVAL => h.eval,
-                _ => self.evaluate(pos),
+                _ => self.evaluate(pos, ply),
             };
             best = (raw + self.correction(pos, ply)).clamp(-EVAL_LIMIT, EVAL_LIMIT);
             if let Some(h) = hit {
@@ -1421,7 +1421,8 @@ impl NoNet {
         self.deadline = opts.max_time_ms.map(|ms| started + std::time::Duration::from_millis(ms));
         self.max_nodes = opts.max_nodes.unwrap_or(u64::MAX);
         if opts.small_net != self.views.is_some() {
-            self.views = opts.small_net.then(|| Views::new(&NET));
+            self.views = opts.small_net.then(|| Views::new(&NET, MAX_PLY));
+            self.evaluator = Evaluator::default();
         }
         self.aborted = None;
         self.tel = Telemetry::default();
