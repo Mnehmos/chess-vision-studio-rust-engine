@@ -12,3 +12,4 @@ done
 build/rattle build --unproved -O3 --whole-program --crate-name diamondback --output "$output" \
   --library-crates core,os,access,heap,global,alloc,std "${crates[@]}" \
   "promises=$here/promises/src/lib.rt,core,std" "diamondback=$here/engine/src/main.rs,core,std,promises"
+cp "$here/../src/eval/net.bin" "$(dirname "$output")/"

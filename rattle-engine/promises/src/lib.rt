@@ -12,11 +12,14 @@ pub fn budget(left: u64, bonus: u64, turns: u64) -> (u64, u64)
     ensures in_order { result.0 ≤ result.1 }
     ensures thinks { 0 < result.1 }
 {
-    let share = left / turns + bonus * 3 / 4;
     let half = if left < 2 { 1 } else { left / 2 };
-    let wanted = share * 3;
+    let share = left / turns + bonus * 3 / 4;
+    let third = left / 3;
+    let eager = if share > third { third } else { share };
+    let eager = if eager == 0 { 1 } else { eager };
+    let most = left * 2 / 5;
+    let wanted = if eager * 5 > most { most } else { eager * 5 };
     let hard = if wanted > half { half } else if wanted == 0 { 1 } else { wanted };
-    let eager = share * 6 / 10;
     let soft = if eager > hard { hard } else { eager };
     (soft, hard)
 }
