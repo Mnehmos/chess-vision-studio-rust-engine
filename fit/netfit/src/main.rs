@@ -1,12 +1,11 @@
 //! Trains the network in src/eval/net.rs from self-play records.
 //!
 //!   netfit OUT.net [--hidden 256] [--epochs 20] [--rate 0.001] [--mix 0.3] [--mix-end M]
-//!          [--curve 160] [--batch 16384] [--seed 1] [--base 1] RECORDS.jsonl...
+//!          [--curve 160] [--batch 16384] [--seed 1] RECORDS.jsonl...
 //!
 //! The target for each quiet position mixes the chance of winning that the search score
 //! implies with the game's result (`--mix` is the result's share, moving to `--mix-end` over
-//! the run). With `--base 1` the net learns what to add to the handcrafted evaluation. Each
-//! input weight is the sum of one shared by all king sets and one of its own, so rare king
+//! the run). Each input weight is the sum of one shared by all king sets and one of its own, so rare king
 //! positions still learn from common ones. One block of 2,000 lines in 50 is held out.
 //! `--from OUT.net.raw` starts from an earlier net; with `--epochs 0` that only measures it.
 //! `--decay D` shrinks each input weight's own part towards the shared ones.
@@ -21,8 +20,9 @@
 //!
 //! gives the held-out loss as the engine's own code computes it.
 use cvs_bitboard_core::eval::net::{output, view, Net, Views, INPUTS, OUTPUTS, SCALE, SETS, STATES, UNIT, WEIGHT};
-use cvs_bitboard_core::eval::terms::{reach, Evaluator};
+use cvs_bitboard_core::eval::terms::reach;
 use cvs_bitboard_core::attacks::is_square_attacked;
+use cvs_bitboard_core::huge;
 use cvs_bitboard_core::movegen::generate_legal_list;
 use cvs_bitboard_core::see::see_ge;
 use cvs_bitboard_core::Position;
@@ -54,13 +54,11 @@ struct Row {
     /// Two bits a piece in square order: attacked by the other side, and defended by its own.
     states: u64,
     cp: i16,
-    /// The handcrafted evaluation from the side to move, or 0 when the net replaces it.
-    base: i16,
     /// What the teachers say, from the side to move, or `NO_TEACHER`.
     soft: i16,
     /// Twice White's result, or 3 when the position is not from a game.
-    res: u8,
-    stm: u8,
+    res: u16,
+    stm: u16,
 }
 
 impl Row {
@@ -72,7 +70,7 @@ impl Row {
     }
 }
 
-fn pack(line: &str, terms: &mut Evaluator, adds: bool) -> Option<Row> {
+fn pack(line: &str) -> Option<Row> {
     let field = |name: &str| {
         let at = line.find(name)? + name.len();
         let rest = &line[at..];
@@ -84,16 +82,14 @@ fn pack(line: &str, terms: &mut Evaluator, adds: bool) -> Option<Row> {
     }
     let res: f32 = field("\"res\":")?.parse().ok()?;
     let pos = position(line)?;
-    let mut row = row_of(&pos, terms, adds);
-    (row.cp, row.res) = (cp as i16, (res * 2.0) as u8);
+    let mut row = row_of(&pos);
+    (row.cp, row.res) = (cp as i16, (res * 2.0) as u16);
     Some(row)
 }
 
 /// The inputs of a position, without labels.
-fn row_of(pos: &Position, terms: &mut Evaluator, adds: bool) -> Row {
-    let white = if adds { terms.white_for_net(pos) as i16 } else { 0 };
-    let base = if pos.stm.index() == 0 { white } else { -white };
-    let mut row = Row { all: pos.all, pieces: [0; 16], states: 0, cp: 0, base, soft: NO_TEACHER, res: 3, stm: pos.stm.index() as u8 };
+fn row_of(pos: &Position) -> Row {
+    let mut row = Row { all: pos.all, pieces: [0; 16], states: 0, cp: 0, soft: NO_TEACHER, res: 3, stm: pos.stm.index() as u16 };
     let reach = reach(pos);
     let (mut bb, mut i) = (pos.all, 0);
     while bb != 0 {
@@ -180,7 +176,7 @@ fn learn(rows: &[Row], w: &[f32], g: Option<&mut [f32]>, s: &Shape, mix: f32, cu
             }
         }
         let o = output(n as u32);
-        let mut y = w[s.out_bias() + o] + r.base as f32 / SCALE as f32;
+        let mut y = w[s.out_bias() + o];
         for v in 0..2 {
             let ow = &w[s.out() + (o * 2 + v) * h..][..h];
             let mut lanes = [0f32; 16];
@@ -263,12 +259,12 @@ fn merge(w: &[f32], out: &mut [f32], s: &Shape) {
     });
 }
 
-fn save(path: &str, w: &[f32], s: &Shape, adds: bool) {
+fn save(path: &str, w: &[f32], s: &Shape) {
     let mut m = vec![0f32; s.len()];
     merge(w, &mut m, s);
     let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
     f.write_all(&(s.h as u32).to_le_bytes()).unwrap();
-    f.write_all(&(adds as u32).to_le_bytes()).unwrap();
+    f.write_all(&0u32.to_le_bytes()).unwrap();
     let mut short = |x: f32, unit: i32| {
         let v = (x * unit as f32).round().clamp(-32768.0, 32767.0) as i16;
         f.write_all(&v.to_le_bytes()).unwrap();
@@ -302,12 +298,11 @@ fn teach(out: &str, nets: &str, files: &[String]) {
     let next = std::sync::Mutex::new(files.iter());
     let file = std::sync::Mutex::new(std::fs::File::create(out).unwrap());
     let work = || {
-        let mut terms = Evaluator::default();
         let mut views: Vec<Views> = nets.iter().map(|n| Views::new(n, 1)).collect();
-        let mut ask = |pos: &Position, base: i16, ply: usize| {
+        let mut ask = |pos: &Position, ply: usize| {
             let reach = reach(pos);
             let each = nets.iter().zip(&mut views);
-            let sum: i32 = each.map(|(n, v)| v.evaluate(n, pos, reach, ply) + if n.adds { base as i32 } else { 0 }).sum();
+            let sum: i32 = each.map(|(n, v)| v.evaluate(n, pos, reach, ply)).sum();
             (sum / nets.len() as i32).clamp(-5000, 5000) as i16
         };
         loop {
@@ -317,9 +312,9 @@ fn teach(out: &str, nets: &str, files: &[String]) {
             let r = std::io::BufReader::new(std::fs::File::open(f).expect(f));
             for (_, l) in r.lines().enumerate().filter(|(i, _)| !held_out(*i)) {
                 let l = l.unwrap();
-                let Some(mut row) = pack(&l, &mut terms, true) else { continue };
+                let Some(mut row) = pack(&l) else { continue };
                 let mut pos = position(&l).unwrap();
-                row.soft = ask(&pos, row.base, 1);
+                row.soft = ask(&pos, 1);
                 rows.push(row);
                 let moves = generate_legal_list(&mut pos);
                 let mut tries = (0..4).filter(|_| moves.len() > 0).map(|_| moves.get(rng.next() as usize % moves.len()));
@@ -328,8 +323,8 @@ fn teach(out: &str, nets: &str, files: &[String]) {
                 };
                 pos.make(mv);
                 if !is_square_attacked(&pos, pos.king_sq(pos.stm), pos.stm.flip(), pos.all) {
-                    let mut near = row_of(&pos, &mut terms, true);
-                    near.soft = ask(&pos, near.base, 0);
+                    let mut near = row_of(&pos);
+                    near.soft = ask(&pos, 0);
                     rows.push(near);
                 }
             }
@@ -346,6 +341,7 @@ fn load(mut f: &std::fs::File, first: u64, n: usize, rows: &mut Vec<Row>) {
     use std::io::{Read, Seek, SeekFrom};
     rows.clear();
     rows.reserve_exact(n);
+    huge::advise(rows.as_ptr(), n);
     f.seek(SeekFrom::Start(first * size_of::<Row>() as u64)).unwrap();
     // SAFETY: the same program wrote the file, and every value of every field is valid.
     unsafe {
@@ -354,21 +350,21 @@ fn load(mut f: &std::fs::File, first: u64, n: usize, rows: &mut Vec<Row>) {
     }
 }
 
-const _: () = assert!(size_of::<Row>() == 8 + 16 + 8 + 2 + 2 + 2 + 1 + 1);
+const _: () = assert!(size_of::<Row>() == 8 + 16 + 8 + 4 * 2);
 
 /// The held-out loss of a net as the engine computes it, in whole numbers. It should match what
 /// training printed; a difference means that the two programs disagree.
 fn check(net: &str, files: &[String]) {
     let net = Net::parse(&std::fs::read(net).unwrap()).expect("a net of this design");
-    let (mut terms, mut views) = (Evaluator::default(), Views::new(&net, 2));
+    let mut views = Views::new(&net, 2);
     let (mut sum, mut results, mut n) = (0.0, 0.0, 0);
     for f in files {
         let r = std::io::BufReader::new(std::fs::File::open(f).expect(f));
         for (i, l) in r.lines().enumerate().filter(|(i, _)| held_out(*i)) {
             let l = l.unwrap();
-            let Some(r) = pack(&l, &mut terms, net.adds) else { continue };
+            let Some(r) = pack(&l) else { continue };
             let pos = position(&l).unwrap();
-            let y = views.evaluate(&net, &pos, reach(&pos), i % 3) + r.base as i32;
+            let y = views.evaluate(&net, &pos, reach(&pos), i % 3);
             let log_loss = |mix: f32| {
                 let q = sigmoid(y as f32 / CURVE).clamp(1e-6, 1.0 - 1e-6);
                 let t = r.target(mix, CURVE);
@@ -380,6 +376,13 @@ fn check(net: &str, files: &[String]) {
         }
     }
     println!("{n} held out: {:.5}, results only {:.5}", sum / n as f64, results / n as f64);
+}
+
+/// On large memory pages, which training reads at random.
+fn zeros(n: usize) -> Vec<f32> {
+    let v = vec![0f32; n];
+    huge::advise(v.as_ptr(), n);
+    v
 }
 
 fn main() {
@@ -406,7 +409,6 @@ fn main() {
     let mix = get("mix", 0.3);
     let mix_end = get("mix-end", mix);
     let curve = get("curve", CURVE);
-    let adds = get("base", 0.0) > 0.0;
     let batch = get("batch", 16384.0) as usize;
     let mut rng = Rng(get("seed", 1.0) as u64);
 
@@ -416,12 +418,11 @@ fn main() {
     let parts: Vec<(Vec<Row>, Vec<Row>)> = std::thread::scope(|t| {
         let hands: Vec<_> = (0..THREADS).map(|_| t.spawn(|| {
             let (mut a, mut b) = (Vec::new(), Vec::new());
-            let mut terms = Evaluator::default();
             loop {
                 let Some(f) = next.lock().unwrap().next() else { return (a, b) };
                 let r = std::io::BufReader::new(std::fs::File::open(f).expect(f));
                 for (i, l) in r.lines().enumerate() {
-                    if let Some(x) = pack(&l.unwrap(), &mut terms, adds) {
+                    if let Some(x) = pack(&l.unwrap()) {
                         if held_out(i) { b.push(x) } else if !only_held { a.push(x) }
                     }
                 }
@@ -435,17 +436,14 @@ fn main() {
         held.extend(b);
     }
     // Rows from `netfit teach` take the place of the records', which are still held out.
-    let taught = opts.get("rows").map(|p| {
-        assert!(adds, "--rows needs --base 1");
-        std::fs::File::open(p).expect(p)
-    });
+    let taught = opts.get("rows").map(|p| std::fs::File::open(p).expect(p));
     let parts = taught.as_ref().map_or(1, |_| get("parts", 1.0) as u64);
     let size = taught.as_ref().map_or(train.len(), |f| f.metadata().unwrap().len() as usize / size_of::<Row>());
     println!("{size} rows, {} held out", held.len());
     let many: Vec<Row> = held.iter().filter(|r| r.all.count_ones() >= 18).copied().collect();
 
     let n = s.len();
-    let mut w = vec![0f32; n];
+    let mut w = zeros(n);
     if let Some(p) = opts.get("from") {
         let raw = std::fs::read(p).unwrap();
         w.iter_mut().zip(raw.chunks_exact(4)).for_each(|(x, b)| *x = f32::from_le_bytes(b.try_into().unwrap()));
@@ -453,14 +451,14 @@ fn main() {
         // About 30 active inputs should leave a unit within its range at the start.
         for x in &mut w[s.shared()..s.bias()] { *x = rng.unit() * 0.06; }
         for x in &mut w[s.bias()..s.out()] { *x = 0.3; }
-        for x in &mut w[s.out()..s.out_bias()] { *x = if adds { 0.0 } else { rng.unit() * 0.02 }; }
+        for x in &mut w[s.out()..s.out_bias()] { *x = rng.unit() * 0.02; }
     }
-    let mut merged = vec![0f32; n];
+    let mut merged = zeros(n);
     merge(&w, &mut merged, &s);
     let (a, b) = (loss(&held, &merged, &s, TEST_MIX, curve), loss(&held, &merged, &s, 1.0, curve));
     println!("start: held out {a:.5}, results only {b:.5}, 18+ pieces {:.5} {:.5}", loss(&many, &merged, &s, TEST_MIX, curve), loss(&many, &merged, &s, 1.0, curve));
-    let (mut m, mut v) = (vec![0f32; n], vec![0f32; n]);
-    let mut grads: Vec<Vec<f32>> = (0..THREADS).map(|_| vec![0f32; n]).collect();
+    let (mut m, mut v) = (zeros(n), zeros(n));
+    let mut grads: Vec<Vec<f32>> = (0..THREADS).map(|_| zeros(n)).collect();
     let each = size / parts as usize;
     let steps = (each / batch * parts as usize) as f32 * epochs;
     let mut step = 0f32;
@@ -515,12 +513,18 @@ fn main() {
                 {
                     let (own, rest) = total.split_at_mut(s.shared());
                     let (size, start) = (PLAIN * s.h, s.shared());
-                    rest[..s.bias() - start].fill(0.0);
-                    for (at, parts) in blocks(s.h) {
-                        for p in parts {
-                            rest[p - start..][..size].iter_mut().zip(&own[at..]).for_each(|(a, x)| *a += x);
+                    let rows = &mut rest[..s.bias() - start];
+                    std::thread::scope(|t| {
+                        for (i, sum) in rows.chunks_exact_mut(size).enumerate() {
+                            let own = &*own;
+                            t.spawn(move || {
+                                sum.fill(0.0);
+                                for (at, _) in blocks(s.h).filter(|(_, p)| p.contains(&(start + i * size))) {
+                                    sum.iter_mut().zip(&own[at..]).for_each(|(a, x)| *a += x);
+                                }
+                            });
                         }
-                    }
+                    });
                 }
                 std::thread::scope(|t| {
                     for (k, (((w, m), v), g)) in w.chunks_mut(size).zip(m.chunks_mut(size)).zip(v.chunks_mut(size)).zip(total.chunks(size)).enumerate() {
@@ -543,8 +547,8 @@ fn main() {
         // Held out: loss against the training target, and against the results alone.
         let (a, r) = (loss(&held, &merged, &s, TEST_MIX, curve), loss(&held, &merged, &s, 1.0, curve));
         println!("epoch {:2}: train {:.5}, held out {:.5}, results only {:.5}, 18+ pieces {:.5} {:.5}, {:.0}s", epoch + 1, sum / count as f64, a, r, loss(&many, &merged, &s, TEST_MIX, curve), loss(&many, &merged, &s, 1.0, curve), started.elapsed().as_secs_f64());
-        save(&out, &w, &s, adds);
+        save(&out, &w, &s);
+        let raw: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(format!("{out}.raw"), raw).unwrap();
     }
-    let raw: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-    std::fs::write(format!("{out}.raw"), raw).unwrap();
 }

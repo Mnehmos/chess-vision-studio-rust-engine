@@ -2,7 +2,7 @@
 //! that random reads of it would need. Does nothing elsewhere, or when the system refuses.
 
 /// For memory that is allocated but not written yet.
-pub(crate) fn advise<T>(start: *const T, len: usize) {
+pub fn advise<T>(start: *const T, len: usize) {
     #[cfg(target_os = "linux")]
     {
         const PAGE: usize = 4096;
