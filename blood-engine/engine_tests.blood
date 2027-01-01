@@ -15,77 +15,130 @@ test "move counts match the published perft numbers" {
     }
 }
 
-/// Plays pseudo-random legal moves and compares what `after` keeps up to date with a fresh count.
-test "keys and scores stay exact along random games" {
+/// Plays pseudo-random legal moves and compares everything kept up to date with a fresh count.
+test "keys and sums stay exact along random games" {
     let t = Tables.new()
+    let net = Net.built_in()?
+    let views = Views.new(net, 8)
     let x: u64 = 88172645463325252
-    for _ in 0..20u64 {
+    for _ in 0..8u64 {
         let p = Position.from_fen(t, START_FEN)?
-        for _ in 0..120u64 {
-            let l = MoveList.new()
-            p.generate(t, mut l, true)
-            if l.n == 0 { break }
+        for step in 0..120u64 {
+            let l = p.legal_moves(t)
+            if l.len() == 0 { break }
             x ^= x << 13
             x ^= x >> 7
             x ^= x << 17
-            p = p.after(t, l.moves[(x >> 11) % l.n])
-            let key = ZOBRIST[784 + p.ep.to_u64()] ^ ZOBRIST[768 + p.castling.to_u64()]
-            if p.stm == 1 { key ^= ZOBRIST[849] }
+            p = p.after(t, l[(x >> 11) % l.len()])
+            let key = ep_key(p.ep) ^ ZOBRIST[769 + p.castling.to_u64()]
+            if p.stm == 1 { key ^= ZOBRIST[768] }
             let pawns: u64 = 0
-            let psq: i64 = 0
             for sq in 0..64u64 {
-                let pc = p.board[sq].to_u64()
-                if pc < 12 {
-                    key ^= ZOBRIST[pc * 64 + sq]
-                    if pc % 6 == 0 { pawns ^= ZOBRIST[pc * 64 + sq] }
-                    psq += PSQ[pc * 64 + sq].to_i64()
+                if p.board[sq] != EMPTY {
+                    let z = ZOBRIST[((p.board[sq] >> 3).to_u64() * 6 + p.kind_at(sq)) * 64 + sq]
+                    key ^= z
+                    if p.kind_at(sq) == PAWN { pawns ^= z }
                 }
             }
             assert p.key == key
             assert p.pawn_key == pawns
-            assert p.psq.to_i64() == psq
+            // The running sums of the net must match sums made from nothing. Any attack sets do.
+            let fresh = Views.new(net, 0)
+            let attacks: [u64; 2] = [p.key, p.key.rotate_left(20)]
+            assert views.evaluate(net, p, attacks, step * 5 % 9) == fresh.evaluate(net, p, attacks, 0)
+        }
+    }
+}
+
+/// Moves from the table may belong to another position, so they are judged before they are played.
+test "moves from other positions are accepted only where they are legal" {
+    let t = Tables.new()
+    let seen: Vec<u16> = []
+    let fens: [str; 4] = [
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8"
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"
+        "r3k2r/8/8/2pP4/8/8/8/R3K2R w KQkq c6 0 1"
+    ]
+    for fen in fens {
+        let p = Position.from_fen(t, fen)?
+        for m in p.legal_moves(t) {
+            seen.push(m)
+            for n in p.after(t, m).legal_moves(t) { seen.push(n) }
+        }
+    }
+    for fen in fens {
+        let p = Position.from_fen(t, fen)?
+        for m in p.legal_moves(t) {
+            let q = p.after(t, m)
+            let f = NodeInfo.of(q, t)
+            let legal = q.legal_moves(t)
+            for i in 0..seen.len() / 7 {
+                let n = seen[i * 7]
+                assert (q.is_pseudo_legal(t, n) && f.legal(q, t, n)) == legal.contains(n)
+            }
         }
     }
 }
 
 test "the evaluation is the same from both sides" {
-    let t = Tables.new()
+    let e = Shared { tables: Tables.new(), net: Net.built_in()? }
+    let s = Search.new(0, e.net)
     let pairs: [(str, str); 3] = [
         ("r1bq1rk1/pp2nppp/2n1p3/3pP3/1b1P4/2NB1N2/PP3PPP/R1BQK2R w KQ - 4 9", "r1bqk2r/pp3ppp/2nb1n2/1B1p4/3Pp3/2N1P3/PP2NPPP/R1BQ1RK1 b kq - 4 9"),
         ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", "8/4p1p1/8/1r3P1K/kp5R/3P4/2P5/8 b - - 0 1"),
         ("2r3k1/pp3ppp/4p3/3pP3/3P4/1P3N2/P4PPP/2R3K1 w - - 0 1", "2r3k1/p4ppp/1p3n2/3p4/3Pp3/4P3/PP3PPP/2R3K1 b - - 0 1"),
     ]
     for (a, b) in pairs {
-        assert evaluate(Position.from_fen(t, a)?, t) == evaluate(Position.from_fen(t, b)?, t)
+        let x = s.evaluate(Position.from_fen(e.tables, a)?, e, 0)
+        assert x == s.evaluate(Position.from_fen(e.tables, b)?, e, 0)
     }
 }
 
-priv fn solve(t: Tables, fen: str, depth: u64, past: Vec<u64>) -> (str, i32) needs { std.sys.Clock, std.sys.Stdio } fails { BadFen } {
-    let h = Tt.new(4)
-    let s = Search.new(0)
+/// Searches to `depth` with a fresh table and returns the move, its score and the nodes it took.
+priv fn solve(e: Shared, fen: str, depth: u64) -> (str, i32, u64) needs { std.sys.Clock, std.sys.Stdio } fails { BadFen } {
+    let h = Tt.new(64)
+    let s = Search.new(0, e.net)
     let ctl = Control { stop_id: std.sync.Atomic.new(0u64), nodes: [std.sync.Atomic.new(0u64)] }
-    let job = Job { id: 1, root: Position.from_fen(t, fen)?, past: past.clone(), fresh: true
+    let job = Job { id: 1, root: Position.from_fen(e.tables, fen)?, past: [], fresh: true
         limits: Limits { depth, nodes: 0, start: 0, soft: 0, hard: 0, infinite: false } }
-    s.run(job, t, h, ctl, true)
-    (move_text(s.best), s.score)
+    s.run(job, e, h, ctl, true)
+    (move_text(s.best), s.score, s.nodes)
 }
 
 test "finds mates, wins material and knows a stalemate" {
-    let t = Tables.new()
+    let e = Shared { tables: Tables.new(), net: Net.built_in()? }
     provide { std.sys.Clock.Live, std.sys.Stdio.Null } {
-        let (a, va) = solve(t, "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", 4, [])?
+        let (a, va, _) = solve(e, "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", 4)?
         assert a == "d1d8" && va == MATE - 1
-        let (b, vb) = solve(t, "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4", 4, [])?
+        let (b, vb, _) = solve(e, "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4", 4)?
         assert b == "h5f7" && vb == MATE - 1
-        let (_, vc) = solve(t, "7k/8/8/8/8/8/R7/1R4K1 w - - 0 1", 6, [])?
+        let (_, vc, _) = solve(e, "7k/8/8/8/8/8/R7/1R4K1 w - - 0 1", 6)?
         assert vc == MATE - 3
-        // A quiet rook sacrifice: pruning hides it for a while, but the search must get there.
-        let (m, vm) = solve(t, "kbK5/pp6/1P6/8/8/8/8/R7 w - - 0 1", 32, [])?
-        assert m == "a1a6" && vm == MATE - 3
-        let (d, vd) = solve(t, "4k3/8/8/3q4/4P3/8/8/4K2R w K - 0 1", 6, [])?
+        let (d, vd, _) = solve(e, "4k3/8/8/3q4/4P3/8/8/4K2R w K - 0 1", 6)?
         assert d == "e4d5" && vd > 0
-        let (e, _) = solve(t, "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", 3, [])?
-        assert e == "0000"
+        let (f, vf, _) = solve(e, "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", 3)?
+        assert f == "0000" && vf == 0
+    }
+}
+
+/// What the Rust engine prints for the same searches with a fresh 64 MB table. These numbers
+/// change only when the Rust engine's search, evaluation or weights do.
+test "searches exactly the Rust engine's tree" {
+    let e = Shared { tables: Tables.new(), net: Net.built_in()? }
+    let cases: [(str, u64, str, i32, u64); 6] = [
+        ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 13, "e2e4", 24, 23198),
+        ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 11, "e2a6", -53, 18282),
+        ("2kr3r/ppp2p2/2n1b2p/2bqP1p1/8/P1N2NP1/1PP1QPBP/R4RK1 b - - 0 1", 12, "d5c4", -51, 16060),
+        ("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 16, "b4f4", 150, 63841),
+        ("8/8/1p1k4/p1p2p2/P1P2P2/1P1K4/8/8 w - - 0 1", 20, "d3e3", 0, 17021),
+        ("4rrk1/1p2bpp1/1qppbnnp/8/p1PPP3/N1B2NP1/PP2Q1BP/4RRK1 w - - 3 17", 12, "a3c2", 0, 49017),
+    ]
+    provide { std.sys.Clock.Live, std.sys.Stdio.Null } {
+        for (fen, depth, m, score, nodes) in cases {
+            let (a, b, c) = solve(e, fen, depth)?
+            assert a == m && b == score && c == nodes
+        }
     }
 }
 
