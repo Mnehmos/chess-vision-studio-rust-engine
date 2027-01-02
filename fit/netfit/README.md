@@ -1,7 +1,8 @@
 # Training the small net
 
 `netfit` trains the net in `src/eval/net.bin`, which is the whole evaluation of the search in
-`src/search/nonet.rs`. It learns only from this engine's own games. `--no-small-net` turns the net
+`src/search/nonet.rs`. It learns from this engine's own games, and since
+2027-01-02 also from Stockfish's scores for some of their positions. `--no-small-net` turns the net
 off and brings back the handcrafted evaluation.
 
 One turn of the loop, on 4 threads:
@@ -46,5 +47,18 @@ target/release/netfit new.net --hidden 256 --epochs 4 --batch 65536 --rows taugh
 
 The rows take about 80 bytes a position of disk and memory. The games are still named in the second
 command because the held-out positions come from them. Results: [kaizen-net](../../benchmarks/loop/kaizen-net/README.md).
+
+## Stockfish's scores
+
+The present net had a last step: two short rounds on 6 million positions from the newest games, with
+the scores of Stockfish 16 in place of the engine's own.
+
+```bash
+python3 stockfish_scores.py STOCKFISH 2000 games-1.jsonl scored-1.jsonl     # one process a core
+target/release/netfit new.net --hidden 256 --epochs 2 --rate 0.0004 --mix 0.1 --mix-end 0.3 \
+  --decay 0.5 --from OLD.net.raw scored-*.jsonl
+```
+
+Results: [stockfish-scores](../../benchmarks/loop/stockfish-scores/README.md).
 
 The build uses `target-cpu=native`, so a program built on one machine may not run on another.
