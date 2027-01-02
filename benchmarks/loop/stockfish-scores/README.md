@@ -24,7 +24,29 @@ Against full Stockfish 16 at 10+0.1, on 150 sealed openings not used before, the
 23.0% of 300 games (11-173-116, -210 Elo, range -243 to -180). The net-alone engine scored
 18.2% of 300 (-261) the day before, but on other openings, so the two do not compare exactly.
 
-## How it was made
+## Second step: Stockfish's judgment
+
+Where does the distance to Stockfish come from? A test-only build used Stockfish 16's own evaluation in this
+engine's search. At 10,000 nodes a move, 200 games each:
+
+| Match | W-L-D | Score | Elo |
+|---|---:|---:|---:|
+| The net above against Stockfish 16 | 23-114-63 | 27.3% | -171 ± 42 |
+| This search with Stockfish's evaluation against Stockfish 16 | 49-63-88 | 46.5% | -24 ± 37 |
+| This search with Stockfish's evaluation against the net above | 108-25-67 | 70.8% | +153 ± 42 |
+
+At that length, most of the distance is in the evaluation. So the net above then learned Stockfish's
+evaluation of all 158 million positions and as many neighbours. **This is the net in the engine now.**
+
+| Match | Limit | Games | W-L-D | Score | Elo |
+|---|---|---:|---:|---:|---:|
+| Second net against the net above | 1+0.02 | 1,000 | 369-194-437 | 58.8% | +61 ± 16 |
+| The same | 5,000 nodes | 2,000 | 764-581-655 | 54.6% | +32 ± 13 |
+
+Its error against Stockfish's evaluation fell from 88 to 51 centipawns on one file of the training
+games, so the error on new positions may be larger. The second net has not played Stockfish yet.
+
+## How the first step was made
 
 1. 6.4 million quiet positions were drawn from the 20 million of the newest self-play games.
 2. Stockfish 16 searched each for 2,000 nodes: about 1,700 positions a second on four cores, an
@@ -35,6 +57,10 @@ The commands are in [fit/netfit](../../../fit/netfit/README.md).
 
 ## Tried and dropped
 
+- **A larger net with two more layers.** 384 units, taught the same way: 57.4% of 2,000 games at 5,000 nodes
+  against the first net (+51 ± 13), but 57% more time a node. Not tried on a clock.
+- **Positions met in the search, scored by Stockfish.** 4.2 million of them, in three nets: 49.5%, 43.1% and
+  49.1% of 2,000 games each at 5,000 nodes against the first net.
 - **More self-play alone.** 20 million more positions, two retrained teachers and three more rounds:
   50.4% of 1,500 games on a clock (+3 ± 12).
 - **New search settings.** 21 settings were tried in random halves over 18,000 games at 5,000 nodes, and 11 got

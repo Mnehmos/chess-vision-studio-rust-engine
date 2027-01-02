@@ -1,5 +1,5 @@
 //! A small neural evaluation, trained by `fit/netfit` on this engine's own games,
-//! and then on Stockfish's scores for some of their positions.
+//! and then on Stockfish's scores and its net's judgment of their positions.
 //!
 //! Two views of the board, one from each side, share one input layer: a square for every
 //! piece, in one of eight sets chosen by where that side's king stands, mirrored so that the
