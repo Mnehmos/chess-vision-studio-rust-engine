@@ -20,7 +20,9 @@ Ranges are 95%.
 The twin was trained in the same way on the same positions, but with the engine's own scores. It
 gained nothing, so the gain comes from Stockfish's scores and not from the extra training.
 
-The new net has not yet played against Stockfish itself.
+Against full Stockfish 16 at 10+0.1, on 150 sealed openings not used before, the new net scored
+23.0% of 300 games (11-173-116, -210 Elo, range -243 to -180). The net-alone engine scored
+18.2% of 300 (-261) the day before, but on other openings, so the two do not compare exactly.
 
 ## How it was made
 
@@ -40,11 +42,17 @@ The commands are in [fit/netfit](../../../fit/netfit/README.md).
 - **Twice as many of Stockfish's scores.** Against the new net, three rounds on 12 million positions
   scored 47.3% of 2,000 games on a clock. One and two rounds scored 48.5% to 49.0% of
   2,000 games each at 5,000 nodes.
+- **Passing the scores on through slower nets.** Two slower nets learned from 12 million of
+  Stockfish's scores, labelled all 158 million positions and taught the fast net: 51.1% of 2,000 games
+  on a clock against the new net (+8 ± 11). With the last step above on top: 50.1% of 2,000 (+1 ± 12).
 
 ## Lessons
 
 - **How well scores predict the results of self-play says little about how well they teach.** By that
   measure Stockfish at 2,000 nodes was level with the engine's own scores at 700. Searching
   longer, with either engine, did not improve it.
+- **A better fit was not a stronger engine.** Those two nets predict Stockfish's scores on held-out
+  positions better than the new net (a loss of 0.5147 and 0.5136 against 0.5159) and play about level with
+  it. They may have met some of those positions before, with the slower nets' scores.
 - **Settings tuned at a fixed number of nodes did not hold on a clock.** Tune on a clock.
 - **A short round is enough when adding new scores to a trained net.** The third round made it worse.
